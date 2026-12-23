@@ -141,3 +141,7 @@ bin/farmhand selftest                                  # the real thing, against
 
 `FARMHAND_TRACE=1` prints the protocol traffic on stderr. `FARMHAND_HOME` moves the folder that
 holds `runs/` and `.sessions/` (default `~/farmhand`).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
