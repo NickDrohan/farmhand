@@ -1,0 +1,427 @@
+# a JSON reader: one pass over the text builds a flat array of nodes that point back
+# into it. values are never copied, so a subtree is re-emitted by copying its span
+
+use farmhand.buf;
+use farmhand.buf.Buf;
+use A: std.allocator;
+use std.allocator.page;
+use std.memory;
+use std.system.panic.panic;
+use std.text.parse;
+use std.types.bool.bool;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+
+pub val NONE: i64 = 0 - 1;
+
+pub val K_NULL:  u8 = 0;
+pub val K_FALSE: u8 = 1;
+pub val K_TRUE:  u8 = 2;
+pub val K_NUM:   u8 = 3;
+pub val K_STR:   u8 = 4;
+pub val K_ARR:   u8 = 5;
+pub val K_OBJ:   u8 = 6;
+pub val K_NONE:  u8 = 255;
+
+pub rec Node {
+    kind:    u8;
+    start:   usize;
+    end:     usize;
+    key:     usize;
+    key_end: usize;
+    first:   i64;
+    next:    i64;
+}
+
+pub rec Doc {
+    src:   *u8;
+    len:   usize;
+    nodes: *Node;
+    count: usize;
+    cap:   usize;
+    a:     *A.Allocator;
+    pos:   usize;
+    bad:   bool;
+}
+
+fun add(d: *Doc, kind: u8, start: usize) i64 {
+    if (d.count == d.cap) {
+        var cap: usize = d.cap * 2;
+        if (cap < 32) { cap = 32; }
+        val r: res[*Node, A.Error] = A.reallocate[Node](d.a, d.nodes, d.cap, cap);
+        if (sel r.err) {
+            panic("farmhand: out of memory\n");
+            ret NONE;
+        }
+        d.nodes = r.ok;
+        d.cap   = cap;
+    }
+    d.nodes[d.count] = Node{kind: kind, start: start, end: start, key: 0, key_end: 0, first: NONE, next: NONE};
+    d.count          = d.count + 1;
+    ret (d.count - 1)::i64;
+}
+
+fun skip(d: *Doc) {
+    for (d.pos < d.len) {
+        val c: u8 = d.src[d.pos];
+        if (c == ' ' || c == '\n' || c == '\t' || c == '\r') { d.pos = d.pos + 1; }
+        or                                                   { brk; }
+    }
+}
+
+# from an opening quote to just past the closing one
+fun string(d: *Doc) {
+    d.pos = d.pos + 1;
+    for (d.pos < d.len) {
+        val c: u8 = d.src[d.pos];
+        if (c == '\\') { d.pos = d.pos + 2; }
+        or (c == '"') {
+            d.pos = d.pos + 1;
+            ret;
+        }
+        or { d.pos = d.pos + 1; }
+    }
+    d.bad = 1;
+}
+
+fun word(d: *Doc, w: str, kind: u8) i64 {
+    val n: usize = str_len(w);
+    if (d.pos + n > d.len || !memory.equal[u8](?d.src[d.pos], w, n)) {
+        d.bad = 1;
+        ret NONE;
+    }
+    val node: i64 = add(d, kind, d.pos);
+    d.pos                    = d.pos + n;
+    d.nodes[node::usize].end = d.pos;
+    ret node;
+}
+
+fun number(d: *Doc) i64 {
+    val start: usize = d.pos;
+    for (d.pos < d.len) {
+        val c: u8 = d.src[d.pos];
+        if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') { d.pos = d.pos + 1; }
+        or                                                                                      { brk; }
+    }
+    if (d.pos == start) {
+        d.bad = 1;
+        ret NONE;
+    }
+    val node: i64 = add(d, K_NUM, start);
+    d.nodes[node::usize].end = d.pos;
+    ret node;
+}
+
+fun container(d: *Doc, kind: u8, close: u8) i64 {
+    val n: i64 = add(d, kind, d.pos);
+    d.pos = d.pos + 1;
+    var last: i64 = NONE;
+    skip(d);
+    if (d.pos < d.len && d.src[d.pos] == close) {
+        d.pos                 = d.pos + 1;
+        d.nodes[n::usize].end = d.pos;
+        ret n;
+    }
+    for {
+        var ks: usize = 0;
+        var ke: usize = 0;
+        if (kind == K_OBJ) {
+            skip(d);
+            if (d.pos >= d.len || d.src[d.pos] != '"') {
+                d.bad = 1;
+                ret NONE;
+            }
+            ks = d.pos + 1;
+            string(d);
+            if (d.bad) { ret NONE; }
+            ke = d.pos - 1;
+            skip(d);
+            if (d.pos >= d.len || d.src[d.pos] != ':') {
+                d.bad = 1;
+                ret NONE;
+            }
+            d.pos = d.pos + 1;
+        }
+        val child: i64 = value(d);
+        if (child == NONE) { ret NONE; }
+        d.nodes[child::usize].key     = ks;
+        d.nodes[child::usize].key_end = ke;
+        if (last == NONE) { d.nodes[n::usize].first = child; }
+        or                { d.nodes[last::usize].next = child; }
+        last = child;
+        skip(d);
+        if (d.pos >= d.len) {
+            d.bad = 1;
+            ret NONE;
+        }
+        val c: u8 = d.src[d.pos];
+        d.pos = d.pos + 1;
+        if (c == close) { brk; }
+        if (c != ',') {
+            d.bad = 1;
+            ret NONE;
+        }
+    }
+    d.nodes[n::usize].end = d.pos;
+    ret n;
+}
+
+fun value(d: *Doc) i64 {
+    skip(d);
+    if (d.pos >= d.len) {
+        d.bad = 1;
+        ret NONE;
+    }
+    val c: u8 = d.src[d.pos];
+    if (c == '{') { ret container(d, K_OBJ, '}'); }
+    if (c == '[') { ret container(d, K_ARR, ']'); }
+    if (c == '"') {
+        val n: i64 = add(d, K_STR, d.pos);
+        string(d);
+        if (d.bad) { ret NONE; }
+        d.nodes[n::usize].end = d.pos;
+        ret n;
+    }
+    if (c == 't') { ret word(d, "true", K_TRUE); }
+    if (c == 'f') { ret word(d, "false", K_FALSE); }
+    if (c == 'n') { ret word(d, "null", K_NULL); }
+    ret number(d);
+}
+
+# parse len bytes of src, which must outlive the Doc. the root is node 0
+# ---
+# ret: the document; ok(d) says whether the text was well formed
+pub fun read(a: *A.Allocator, src: *u8, len: usize) Doc {
+    var d:    Doc = Doc{src: src, len: len, nodes: nil, count: 0, cap: 0, a: a, pos: 0, bad: 0};
+    val root: i64 = value(?d);
+    skip(?d);
+    if (root == NONE || d.pos != d.len) { d.bad = 1; }
+    ret d;
+}
+
+# release the node array; the Doc reads as empty afterwards
+pub fun free(d: *Doc) {
+    if (d.nodes != nil) { A.deallocate[Node](d.a, d.nodes, d.cap); }
+    d.nodes = nil;
+    d.count = 0;
+    d.cap   = 0;
+}
+
+pub fun ok(d: *Doc) bool {
+    ret !d.bad && d.count > 0;
+}
+
+pub fun kind(d: *Doc, n: i64) u8 {
+    if (n < 0 || n::usize >= d.count) { ret K_NONE; }
+    ret d.nodes[n::usize].kind;
+}
+
+pub fun first(d: *Doc, n: i64) i64 {
+    if (n < 0 || n::usize >= d.count) { ret NONE; }
+    ret d.nodes[n::usize].first;
+}
+
+pub fun next(d: *Doc, n: i64) i64 {
+    if (n < 0 || n::usize >= d.count) { ret NONE; }
+    ret d.nodes[n::usize].next;
+}
+
+pub fun count(d: *Doc, n: i64) i64 {
+    var c: i64 = 0;
+    var i: i64 = first(d, n);
+    for (i != NONE) {
+        c = c + 1;
+        i = next(d, i);
+    }
+    ret c;
+}
+
+# the n-th element of an array, or NONE
+pub fun item(d: *Doc, arr: i64, index: i64) i64 {
+    var c: i64 = 0;
+    var i: i64 = first(d, arr);
+    for (i != NONE) {
+        if (c == index) { ret i; }
+        c = c + 1;
+        i = next(d, i);
+    }
+    ret NONE;
+}
+
+pub fun key_is(d: *Doc, n: i64, key: str) bool {
+    if (n < 0 || n::usize >= d.count) { ret 0; }
+    val node: Node  = d.nodes[n::usize];
+    val klen: usize = str_len(key);
+    if (node.key_end - node.key != klen || node.key == 0) { ret 0; }
+    ret memory.equal[u8](?d.src[node.key], key, klen);
+}
+
+# the member of an object named key, or NONE
+pub fun get(d: *Doc, obj: i64, key: str) i64 {
+    if (kind(d, obj) != K_OBJ) { ret NONE; }
+    var i: i64 = first(d, obj);
+    for (i != NONE) {
+        if (key_is(d, i, key)) { ret i; }
+        i = next(d, i);
+    }
+    ret NONE;
+}
+
+# two levels at once: get(get(obj, a), b)
+pub fun get2(d: *Doc, obj: i64, a: str, b: str) i64 {
+    ret get(d, get(d, obj, a), b);
+}
+
+pub fun raw_ptr(d: *Doc, n: i64) *u8 {
+    if (n < 0 || n::usize >= d.count) { ret nil; }
+    ret ?d.src[d.nodes[n::usize].start];
+}
+
+pub fun raw_len(d: *Doc, n: i64) usize {
+    if (n < 0 || n::usize >= d.count) { ret 0; }
+    ret d.nodes[n::usize].end - d.nodes[n::usize].start;
+}
+
+# append the value exactly as written, or null for NONE
+pub fun raw(d: *Doc, n: i64, out: *Buf) {
+    if (n < 0 || n::usize >= d.count) {
+        buf.text(out, "null");
+        ret;
+    }
+    buf.bytes(out, raw_ptr(d, n), raw_len(d, n));
+}
+
+# append the key of an object member
+pub fun key(d: *Doc, n: i64, out: *Buf) {
+    if (n < 0 || n::usize >= d.count) { ret; }
+    val node: Node = d.nodes[n::usize];
+    buf.bytes(out, ?d.src[node.key], node.key_end - node.key);
+}
+
+fun hex4(p: *u8) u32 {
+    var v: u32   = 0;
+    var i: usize = 0;
+    for (i < 4) {
+        val c: u8  = p[i];
+        var x: u32 = 0;
+        if (c >= '0' && c <= '9') { x = (c - '0')::u32; }
+        or (c >= 'a' && c <= 'f') { x = (c - 'a')::u32 + 10; }
+        or (c >= 'A' && c <= 'F') { x = (c - 'A')::u32 + 10; }
+        v = (v << 4) | x;
+        i = i + 1;
+    }
+    ret v;
+}
+
+fun utf8(out: *Buf, cp: u32) {
+    if (cp < 0x80) { buf.byte(out, cp::u8); }
+    or (cp < 0x800) {
+        buf.byte(out, (0xc0 | (cp >> 6))::u8);
+        buf.byte(out, (0x80 | (cp & 0x3f))::u8);
+    }
+    or (cp < 0x10000) {
+        buf.byte(out, (0xe0 | (cp >> 12))::u8);
+        buf.byte(out, (0x80 | ((cp >> 6) & 0x3f))::u8);
+        buf.byte(out, (0x80 | (cp & 0x3f))::u8);
+    }
+    or {
+        buf.byte(out, (0xf0 | (cp >> 18))::u8);
+        buf.byte(out, (0x80 | ((cp >> 12) & 0x3f))::u8);
+        buf.byte(out, (0x80 | ((cp >> 6) & 0x3f))::u8);
+        buf.byte(out, (0x80 | (cp & 0x3f))::u8);
+    }
+}
+
+# append a string's decoded text; any other value is appended as written
+pub fun text(d: *Doc, n: i64, out: *Buf) {
+    if (kind(d, n) != K_STR) {
+        if (kind(d, n) != K_NONE) { raw(d, n, out); }
+        ret;
+    }
+    var i:   usize = d.nodes[n::usize].start + 1;
+    val end: usize = d.nodes[n::usize].end - 1;
+    for (i < end) {
+        val c: u8 = d.src[i];
+        if (c != '\\' || i + 1 >= end) {
+            buf.byte(out, c);
+            i = i + 1;
+            cnt;
+        }
+        val e: u8 = d.src[i + 1];
+        i = i + 2;
+        if (e == 'n') { buf.byte(out, '\n'); }
+        or (e == 't') { buf.byte(out, '\t'); }
+        or (e == 'r') { buf.byte(out, '\r'); }
+        or (e == 'b') { buf.byte(out, 8); }
+        or (e == 'f') { buf.byte(out, 12); }
+        or (e == 'u' && i + 4 <= end) {
+            var cp: u32 = hex4(?d.src[i]);
+            i = i + 4;
+            if (cp >= 0xd800 && cp < 0xdc00 && i + 6 <= end && d.src[i] == '\\' && d.src[i + 1] == 'u') {
+                val lo: u32 = hex4(?d.src[i + 2]);
+                if (lo >= 0xdc00 && lo < 0xe000) {
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                    i  = i + 6;
+                }
+            }
+            utf8(out, cp);
+        }
+        or { buf.byte(out, e); }
+    }
+}
+
+# whether a string node's decoded text equals s
+pub fun text_is(d: *Doc, n: i64, s: str) bool {
+    if (kind(d, n) != K_STR) { ret 0; }
+    var tmp: Buf = buf.make(d.a);
+    text(d, n, ?tmp);
+    ret str_equals(buf.cstr(?tmp), s);
+}
+
+pub fun num(d: *Doc, n: i64) f64 {
+    if (kind(d, n) != K_NUM) { ret 0.0; }
+    val r: res[f64, parse.ParseError] = parse.parse_f64_len(raw_ptr(d, n), raw_len(d, n));
+    if (sel r.err) { ret 0.0; }
+    ret r.ok;
+}
+
+# a number rounded to the nearest integer
+pub fun int(d: *Doc, n: i64) i64 {
+    val v: f64 = num(d, n);
+    if (v < 0.0) { ret (v - 0.5)::i64; }
+    ret (v + 0.5)::i64;
+}
+
+pub fun truthy(d: *Doc, n: i64) bool {
+    val k: u8 = kind(d, n);
+    if (k == K_TRUE) { ret 1; }
+    if (k == K_NUM)  { ret num(d, n) != 0.0; }
+    if (k == K_STR)  { ret raw_len(d, n) > 2; }
+    ret k == K_ARR || k == K_OBJ;
+}
+
+test read__tree {
+    var a:    A.Allocator;
+    val made: err[A.Error] = page.make(?a);
+    if (sel made.err) { ret 1; }
+    val src: str = "{\"id\": 7, \"result\": {\"list\": [1, -2.5, \"a\\n\\u00e9\\\"\", true, null]}, \"s\": \"x\"} ";
+    var d:   Doc = read(?a, src, str_len(src));
+    if (!ok(?d))                        { ret 2; }
+    if (int(?d, get(?d, 0, "id")) != 7) { ret 3; }
+    val list: i64 = get2(?d, 0, "result", "list");
+    if (kind(?d, list) != K_ARR || count(?d, list) != 5)                 { ret 4; }
+    if (int(?d, item(?d, list, 1)) != -3)                                { ret 5; }
+    if (!text_is(?d, item(?d, list, 2), "a\n\xc3\xa9\""))                { ret 6; }
+    if (!truthy(?d, item(?d, list, 3)) || truthy(?d, item(?d, list, 4))) { ret 7; }
+    var out: Buf = buf.make(?a);
+    raw(?d, list, ?out);
+    if (!str_equals(buf.cstr(?out), "[1, -2.5, \"a\\n\\u00e9\\\"\", true, null]")) { ret 8; }
+    if (get(?d, 0, "missing") != NONE)                                             { ret 9; }
+    val bad: str = "{\"a\": [1, }";
+    var e:   Doc = read(?a, bad, str_len(bad));
+    if (ok(?e)) { ret 10; }
+}

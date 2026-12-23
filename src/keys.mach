@@ -1,0 +1,251 @@
+# a US keyboard: what each key is called, which virtual key code and text it carries,
+# and the macOS editing command a key chord performs in a text field
+
+use std.memory;
+use std.types.bool.bool;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use std.types.string.str_starts_with;
+
+pub val ALT:     i64 = 1;
+pub val CONTROL: i64 = 2;
+pub val META:    i64 = 4;
+pub val SHIFT:   i64 = 8;
+
+pub rec Key {
+    # the DOM key and code values, NUL-terminated
+    key:  [24]u8;
+    code: [24]u8;
+    vk:   i64;
+    # the text one press types, empty for none
+    text: [8]u8;
+    # whether a US layout needs Shift held to produce it
+    shift: bool;
+    # DOM location: 0 standard, 1 left, 2 right
+    loc: i64;
+    # the modifier bit this key is, 0 for none
+    mod: i64;
+}
+
+fun put(dst: *u8, cap: usize, s: str) {
+    var n: usize = str_len(s);
+    if (n > cap - 1) { n = cap - 1; }
+    memory.copy[u8](dst, s, n);
+    dst[n] = 0;
+}
+
+fun set(k: *Key, key: str, code: str, vk: i64, text: str, loc: i64, mod: i64) bool {
+    put(?k.key[0], 24, key);
+    put(?k.code[0], 24, code);
+    put(?k.text[0], 8, text);
+    k.vk    = vk;
+    k.shift = 0;
+    k.loc   = loc;
+    k.mod   = mod;
+    ret 1;
+}
+
+val PLAIN:         [12]u8  = "`-=[]\\;',./\0";
+val SHIFTED:       [12]u8  = "~_+{}|:\"<>?\0";
+val DIGIT_SHIFTED: [11]u8  = ")!@#$%^&*(\0";
+val PUNCT_VK:      [11]i64 = [11]i64{192, 189, 187, 219, 221, 220, 186, 222, 188, 190, 191};
+
+fun punct_code(i: usize) str {
+    if (i == 0) { ret "Backquote"; }
+    if (i == 1) { ret "Minus"; }
+    if (i == 2) { ret "Equal"; }
+    if (i == 3) { ret "BracketLeft"; }
+    if (i == 4) { ret "BracketRight"; }
+    if (i == 5) { ret "Backslash"; }
+    if (i == 6) { ret "Semicolon"; }
+    if (i == 7) { ret "Quote"; }
+    if (i == 8) { ret "Comma"; }
+    if (i == 9) { ret "Period"; }
+    ret "Slash";
+}
+
+# the key that types the ASCII character c
+pub fun from_char(c: u8, k: *Key) bool {
+    var one: [2]u8;
+    one[0] = c;
+    one[1] = 0;
+    var code: [16]u8;
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+        var up: u8 = c;
+        if (c >= 'a') { up = c - 32; }
+        put(?code[0], 16, "KeyA");
+        code[3] = up;
+        set(k, ?one[0], ?code[0], up::i64, ?one[0], 0, 0);
+        k.shift = c <= 'Z';
+        ret 1;
+    }
+    if (c >= '0' && c <= '9') {
+        put(?code[0], 16, "Digit0");
+        code[5] = c;
+        ret set(k, ?one[0], ?code[0], c::i64, ?one[0], 0, 0);
+    }
+    if (c == ' ') { ret set(k, " ", "Space", 32, " ", 0, 0); }
+    var i: usize = 0;
+    for (i < 10) {
+        if (DIGIT_SHIFTED[i] == c) {
+            put(?code[0], 16, "Digit0");
+            code[5] = '0' + i::u8;
+            set(k, ?one[0], ?code[0], 48 + i::i64, ?one[0], 0, 0);
+            k.shift = 1;
+            ret 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < 11) {
+        if (PLAIN[i] == c || SHIFTED[i] == c) {
+            set(k, ?one[0], punct_code(i), PUNCT_VK[i], ?one[0], 0, 0);
+            k.shift = SHIFTED[i] == c;
+            ret 1;
+        }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+# the key called name: a character, a DOM key name such as Enter or ArrowLeft, a DOM
+# code such as KeyW or ShiftRight, or a common alias such as Esc, Ctrl or Cmd
+pub fun lookup(name: str, k: *Key) bool {
+    val n: usize = str_len(name);
+    if (n == 0)                                                                                     { ret 0; }
+    if (n == 1)                                                                                     { ret from_char(name[0], k); }
+    if (str_equals(name, "Enter") || str_equals(name, "Return"))                                    { ret set(k, "Enter", "Enter", 13, "\r", 0, 0); }
+    if (str_equals(name, "Tab"))                                                                    { ret set(k, "Tab", "Tab", 9, "", 0, 0); }
+    if (str_equals(name, "Backspace"))                                                              { ret set(k, "Backspace", "Backspace", 8, "", 0, 0); }
+    if (str_equals(name, "Delete"))                                                                 { ret set(k, "Delete", "Delete", 46, "", 0, 0); }
+    if (str_equals(name, "Escape") || str_equals(name, "Esc"))                                      { ret set(k, "Escape", "Escape", 27, "", 0, 0); }
+    if (str_equals(name, "Space"))                                                                  { ret set(k, " ", "Space", 32, " ", 0, 0); }
+    if (str_equals(name, "ArrowLeft") || str_equals(name, "Left"))                                  { ret set(k, "ArrowLeft", "ArrowLeft", 37, "", 0, 0); }
+    if (str_equals(name, "ArrowUp") || str_equals(name, "Up"))                                      { ret set(k, "ArrowUp", "ArrowUp", 38, "", 0, 0); }
+    if (str_equals(name, "ArrowRight") || str_equals(name, "Right"))                                { ret set(k, "ArrowRight", "ArrowRight", 39, "", 0, 0); }
+    if (str_equals(name, "ArrowDown") || str_equals(name, "Down"))                                  { ret set(k, "ArrowDown", "ArrowDown", 40, "", 0, 0); }
+    if (str_equals(name, "Home"))                                                                   { ret set(k, "Home", "Home", 36, "", 0, 0); }
+    if (str_equals(name, "End"))                                                                    { ret set(k, "End", "End", 35, "", 0, 0); }
+    if (str_equals(name, "PageUp"))                                                                 { ret set(k, "PageUp", "PageUp", 33, "", 0, 0); }
+    if (str_equals(name, "PageDown"))                                                               { ret set(k, "PageDown", "PageDown", 34, "", 0, 0); }
+    if (str_equals(name, "Insert"))                                                                 { ret set(k, "Insert", "Insert", 45, "", 0, 0); }
+    if (str_equals(name, "CapsLock"))                                                               { ret set(k, "CapsLock", "CapsLock", 20, "", 0, 0); }
+    if (str_equals(name, "Shift") || str_equals(name, "ShiftLeft"))                                 { ret set(k, "Shift", "ShiftLeft", 16, "", 1, SHIFT); }
+    if (str_equals(name, "ShiftRight"))                                                             { ret set(k, "Shift", "ShiftRight", 16, "", 2, SHIFT); }
+    if (str_equals(name, "Control") || str_equals(name, "ControlLeft") || str_equals(name, "Ctrl")) { ret set(k, "Control", "ControlLeft", 17, "", 1, CONTROL); }
+    if (str_equals(name, "ControlRight"))                                                           { ret set(k, "Control", "ControlRight", 17, "", 2, CONTROL); }
+    if (str_equals(name, "Alt") || str_equals(name, "AltLeft") || str_equals(name, "Option"))       { ret set(k, "Alt", "AltLeft", 18, "", 1, ALT); }
+    if (str_equals(name, "AltRight"))                                                               { ret set(k, "Alt", "AltRight", 18, "", 2, ALT); }
+    if (str_equals(name, "Meta") || str_equals(name, "MetaLeft") || str_equals(name, "Command") || str_equals(name, "Cmd") || str_equals(name, "ControlOrMeta")) {
+        ret set(k, "Meta", "MetaLeft", 91, "", 1, META);
+    }
+    if (str_equals(name, "MetaRight"))                                                { ret set(k, "Meta", "MetaRight", 93, "", 2, META); }
+    if (n == 4 && str_starts_with(name, "Key") && name[3] >= 'A' && name[3] <= 'Z')   { ret from_char(name[3] + 32, k); }
+    if (n == 6 && str_starts_with(name, "Digit") && name[5] >= '0' && name[5] <= '9') { ret from_char(name[5], k); }
+    if (name[0] == 'F' && n <= 3 && name[1] >= '1' && name[1] <= '9') {
+        var f: i64 = (name[1] - '0')::i64;
+        if (n == 3) {
+            if (name[2] < '0' || name[2] > '9') { ret 0; }
+            f = f * 10 + (name[2] - '0')::i64;
+        }
+        if (f > 12) { ret 0; }
+        ret set(k, name, name, 111 + f, "", 0, 0);
+    }
+    var i: usize = 0;
+    for (i < 11) {
+        if (str_equals(name, punct_code(i))) { ret from_char(PLAIN[i], k); }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+# the macOS editing command the chord performs in a text field, or nil. the browser is
+# told the command outright, since a synthesized key press does not reach AppKit's bindings
+pub fun command(mods: i64, key: str) str {
+    val shift: bool = (mods & SHIFT) != 0;
+    val plain: bool = (mods & (ALT | CONTROL | META)) == 0;
+    val meta:  bool = (mods & (ALT | CONTROL | META)) == META;
+    val alt:   bool = (mods & (ALT | CONTROL | META)) == ALT;
+    if (plain) {
+        if (str_equals(key, "Backspace")) { ret "deleteBackward"; }
+        if (str_equals(key, "Delete"))    { ret "deleteForward"; }
+        # Enter and Tab carry no command: Enter types its own text, and a Tab command
+        # would insert a tab where a person's Tab moves focus
+        if (str_equals(key, "Escape")) { ret "cancelOperation"; }
+        if (str_equals(key, "ArrowLeft")) {
+            if (shift) { ret "moveLeftAndModifySelection"; }
+            ret "moveLeft";
+        }
+        if (str_equals(key, "ArrowRight")) {
+            if (shift) { ret "moveRightAndModifySelection"; }
+            ret "moveRight";
+        }
+        if (str_equals(key, "ArrowUp")) {
+            if (shift) { ret "moveUpAndModifySelection"; }
+            ret "moveUp";
+        }
+        if (str_equals(key, "ArrowDown")) {
+            if (shift) { ret "moveDownAndModifySelection"; }
+            ret "moveDown";
+        }
+        if (str_equals(key, "Home"))     { ret "scrollToBeginningOfDocument"; }
+        if (str_equals(key, "End"))      { ret "scrollToEndOfDocument"; }
+        if (str_equals(key, "PageUp"))   { ret "scrollPageUp"; }
+        if (str_equals(key, "PageDown")) { ret "scrollPageDown"; }
+        ret nil;
+    }
+    if (meta) {
+        if (str_equals(key, "a") || str_equals(key, "A")) { ret "selectAll"; }
+        if (str_equals(key, "c") || str_equals(key, "C")) { ret "copy"; }
+        if (str_equals(key, "x") || str_equals(key, "X")) { ret "cut"; }
+        if (str_equals(key, "v") || str_equals(key, "V")) { ret "paste"; }
+        if (str_equals(key, "z") || str_equals(key, "Z")) {
+            if (shift) { ret "redo"; }
+            ret "undo";
+        }
+        if (str_equals(key, "Backspace")) { ret "deleteToBeginningOfLine"; }
+        if (str_equals(key, "ArrowLeft")) {
+            if (shift) { ret "moveToBeginningOfLineAndModifySelection"; }
+            ret "moveToBeginningOfLine";
+        }
+        if (str_equals(key, "ArrowRight")) {
+            if (shift) { ret "moveToEndOfLineAndModifySelection"; }
+            ret "moveToEndOfLine";
+        }
+        if (str_equals(key, "ArrowUp"))   { ret "moveToBeginningOfDocument"; }
+        if (str_equals(key, "ArrowDown")) { ret "moveToEndOfDocument"; }
+        ret nil;
+    }
+    if (alt) {
+        if (str_equals(key, "Backspace")) { ret "deleteWordBackward"; }
+        if (str_equals(key, "Delete"))    { ret "deleteWordForward"; }
+        if (str_equals(key, "ArrowLeft")) {
+            if (shift) { ret "moveWordLeftAndModifySelection"; }
+            ret "moveWordLeft";
+        }
+        if (str_equals(key, "ArrowRight")) {
+            if (shift) { ret "moveWordRightAndModifySelection"; }
+            ret "moveWordRight";
+        }
+    }
+    ret nil;
+}
+
+test lookup__names_and_characters {
+    var k: Key;
+    if (!lookup("a", ?k) || k.vk != 65 || k.shift || !str_equals(?k.code[0], "KeyA"))    { ret 1; }
+    if (!lookup("Q", ?k) || k.vk != 81 || !k.shift || !str_equals(?k.key[0], "Q"))       { ret 2; }
+    if (!lookup("!", ?k) || k.vk != 49 || !k.shift || !str_equals(?k.code[0], "Digit1")) { ret 3; }
+    if (!lookup("?", ?k) || k.vk != 191 || !k.shift || !str_equals(?k.code[0], "Slash")) { ret 4; }
+    if (!lookup("ControlOrMeta", ?k) || k.mod != META)                                   { ret 5; }
+    if (!lookup("KeyW", ?k) || k.vk != 87 || !str_equals(?k.key[0], "w"))                { ret 6; }
+    if (!lookup("F12", ?k) || k.vk != 123)                                               { ret 7; }
+    if (!lookup("ArrowUp", ?k) || k.vk != 38)                                            { ret 8; }
+    if (lookup("NoSuchKey", ?k))                                                         { ret 9; }
+    if (!str_equals(command(META, "a"), "selectAll"))                                    { ret 10; }
+    if (command(SHIFT, "Tab") != nil)                                                    { ret 11; }
+    if (!str_equals(command(SHIFT, "ArrowLeft"), "moveLeftAndModifySelection"))          { ret 13; }
+    if (command(CONTROL, "a") != nil)                                                    { ret 12; }
+}

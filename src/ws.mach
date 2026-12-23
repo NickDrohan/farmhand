@@ -1,0 +1,321 @@
+# loopback HTTP GET and a WebSocket client (RFC 6455), enough to talk to a browser's
+# debugging endpoint: text frames out, masked; frames in, reassembled; ping answered
+
+use farmhand.buf;
+use farmhand.buf.Buf;
+use A: std.allocator;
+use std.chrono.time;
+use crand:    std.crypto.rand;
+use io_error: std.io.error;
+use std.memory;
+use std.net.ip;
+use std.net.tcp;
+use std.types.bool.bool;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_find;
+use std.types.string.str_len;
+use std.types.string.str_starts_with;
+
+pub rec Conn {
+    stream: tcp.Stream;
+    live:   bool;
+    a:      *A.Allocator;
+    # bytes read from the socket and not yet consumed, from rpos on
+    rbuf: Buf;
+    rpos: usize;
+    # a message being assembled from fragments
+    frag: Buf;
+}
+
+# milliseconds on the monotonic clock
+pub fun now_ms() i64 {
+    val t: time.InstantClock = time.instant();
+    if (sel t.err) { ret 0; }
+    ret t.ok.sec * 1000 + t.ok.nsec / 1000000;
+}
+
+fun write_all(s: *tcp.Stream, p: *u8, n: usize) bool {
+    var done: usize = 0;
+    for (done < n) {
+        val w: res[usize, io_error.Error] = tcp.stream_write(s, ?p[done], n - done);
+        if (sel w.err) {
+            if (w.err.kind == io_error.INTERRUPTED) { cnt; }
+            ret 0;
+        }
+        if (w.ok == 0) { ret 0; }
+        done = done + w.ok;
+    }
+    ret 1;
+}
+
+# read once into b, waiting at most timeout_ms
+# ---
+# ret: bytes read, 0 when the wait ran out, -1 when the peer closed or the read failed
+fun read_some(s: *tcp.Stream, b: *Buf, timeout_ms: i64) i64 {
+    var ms: u64 = 1;
+    if (timeout_ms > 1) { ms = timeout_ms::u64; }
+    buf.reserve(b, 65536);
+    val armed: err[io_error.Error] = tcp.stream_set_read_timeout(s, ms);
+    if (sel armed.err) { ret -1; }
+    val r: res[usize, io_error.Error] = tcp.stream_read(s, ?b.data[b.len], 65536);
+    if (sel r.err) {
+        val k: io_error.Kind = r.err.kind;
+        if (k == io_error.TIMEOUT || k == io_error.WOULD_BLOCK || k == io_error.INTERRUPTED) { ret 0; }
+        ret -1;
+    }
+    if (r.ok == 0) { ret -1; }
+    b.len         = b.len + r.ok;
+    b.data[b.len] = 0;
+    ret r.ok::i64;
+}
+
+fun connect(port: u16, out: *tcp.Stream) bool {
+    val c: res[tcp.Stream, io_error.Error] = tcp.connect(ip.endpoint(127, 0, 0, 1, port));
+    if (sel c.err) { ret 0; }
+    @out = c.ok;
+    ret 1;
+}
+
+# the digits after name in an HTTP header block, or -1
+fun header_int(head: str, name: str) i64 {
+    val at: opt[str] = str_find(head, name);
+    if (sel at.none) { ret -1; }
+    val p: *u8   = at.some;
+    var i: usize = str_len(name);
+    for (p[i] == ' ') { i = i + 1; }
+    var v:   i64  = 0;
+    var any: bool = 0;
+    for (p[i] >= '0' && p[i] <= '9') {
+        v   = v * 10 + (p[i] - '0')::i64;
+        any = 1;
+        i   = i + 1;
+    }
+    if (!any) { ret -1; }
+    ret v;
+}
+
+# GET path from 127.0.0.1:port and append the response body to out
+# ---
+# ret: whether a 200 response arrived whole
+pub fun http_get(a: *A.Allocator, port: u16, path: str, out: *Buf) bool {
+    var s: tcp.Stream;
+    if (!connect(port, ?s)) { ret 0; }
+    fin { tcp.stream_close(?s); }
+    var req: Buf = buf.make(a);
+    buf.text(?req, "GET ");
+    buf.text(?req, path);
+    buf.text(?req, " HTTP/1.1\r\nHost: 127.0.0.1:");
+    buf.int(?req, port::i64);
+    buf.text(?req, "\r\nConnection: close\r\n\r\n");
+    if (!write_all(?s, req.data, req.len)) { ret 0; }
+    var resp:     Buf = buf.make(a);
+    val deadline: i64 = now_ms() + 5000;
+    for {
+        val head_end: opt[str] = str_find(buf.cstr(?resp), "\r\n\r\n");
+        if (sel head_end.some) {
+            val body: *u8   = ?head_end.some[4];
+            val have: usize = resp.len - ((body::usize) - (resp.data::usize));
+            var want: i64   = header_int(buf.cstr(?resp), "Content-Length:");
+            if (want < 0) { want = header_int(buf.cstr(?resp), "content-length:"); }
+            if (want >= 0 && have >= want::usize) {
+                if (!str_starts_with(buf.cstr(?resp), "HTTP/1.1 200")) { ret 0; }
+                buf.bytes(out, body, want::usize);
+                ret 1;
+            }
+        }
+        val left: i64 = deadline - now_ms();
+        if (left <= 0) { ret 0; }
+        val n: i64 = read_some(?s, ?resp, left);
+        if (n < 0) {
+            # closed: a body with no declared length ends here
+            val end: opt[str] = str_find(buf.cstr(?resp), "\r\n\r\n");
+            if (sel end.none)                                      { ret 0; }
+            if (!str_starts_with(buf.cstr(?resp), "HTTP/1.1 200")) { ret 0; }
+            val body: *u8 = ?end.some[4];
+            buf.bytes(out, body, resp.len - ((body::usize) - (resp.data::usize)));
+            ret 1;
+        }
+    }
+    ret 0;
+}
+
+# open a WebSocket to ws://127.0.0.1:port/path
+pub fun open(c: *Conn, a: *A.Allocator, port: u16, path: str) bool {
+    c.live = 0;
+    c.a    = a;
+    c.rbuf = buf.make(a);
+    c.frag = buf.make(a);
+    c.rpos = 0;
+    if (!connect(port, ?c.stream)) { ret 0; }
+    var req: Buf = buf.make(a);
+    buf.text(?req, "GET ");
+    buf.text(?req, path);
+    buf.text(?req, " HTTP/1.1\r\nHost: 127.0.0.1:");
+    buf.int(?req, port::i64);
+    buf.text(?req, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    if (!write_all(?c.stream, req.data, req.len)) {
+        tcp.stream_close(?c.stream);
+        ret 0;
+    }
+    val deadline: i64 = now_ms() + 5000;
+    for {
+        val head_end: opt[str] = str_find(buf.cstr(?c.rbuf), "\r\n\r\n");
+        if (sel head_end.some) {
+            if (!str_starts_with(buf.cstr(?c.rbuf), "HTTP/1.1 101")) {
+                tcp.stream_close(?c.stream);
+                ret 0;
+            }
+            val after: *u8 = ?head_end.some[4];
+            c.rpos = (after::usize) - (c.rbuf.data::usize);
+            c.live = 1;
+            ret 1;
+        }
+        val left: i64 = deadline - now_ms();
+        var n:    i64 = -1;
+        if (left > 0) { n = read_some(?c.stream, ?c.rbuf, left); }
+        if (n < 0) {
+            tcp.stream_close(?c.stream);
+            ret 0;
+        }
+    }
+    ret 0;
+}
+
+pub fun close(c: *Conn) {
+    if (!c.live) { ret; }
+    c.live = 0;
+    tcp.stream_close(?c.stream);
+}
+
+# send one frame with opcode op (1 text, 8 close, 10 pong)
+pub fun send(c: *Conn, op: u8, p: *u8, n: usize) bool {
+    if (!c.live) { ret 0; }
+    var f: Buf = buf.make(c.a);
+    buf.reserve(?f, n + 14);
+    buf.byte(?f, 0x80 | op);
+    if (n < 126) { buf.byte(?f, 0x80 | n::u8); }
+    or (n < 65536) {
+        buf.byte(?f, 0x80 | 126);
+        buf.byte(?f, (n >> 8)::u8);
+        buf.byte(?f, (n & 0xff)::u8);
+    }
+    or {
+        buf.byte(?f, 0x80 | 127);
+        var shift: usize = 56;
+        for {
+            buf.byte(?f, ((n >> shift) & 0xff)::u8);
+            if (shift == 0) { brk; }
+            shift = shift - 8;
+        }
+    }
+    val m:    u32 = crand.u32();
+    var mask: [4]u8;
+    mask[0] = (m & 0xff)::u8;
+    mask[1] = ((m >> 8) & 0xff)::u8;
+    mask[2] = ((m >> 16) & 0xff)::u8;
+    mask[3] = ((m >> 24) & 0xff)::u8;
+    buf.bytes(?f, ?mask[0], 4);
+    var i: usize = 0;
+    for (i < n) {
+        buf.byte(?f, p[i] ^ mask[i & 3]);
+        i = i + 1;
+    }
+    val sent: bool = write_all(?c.stream, f.data, f.len);
+    A.deallocate[u8](c.a, f.data, f.cap);
+    if (!sent) { c.live = 0; }
+    ret sent;
+}
+
+pub fun send_text(c: *Conn, s: str) bool {
+    ret send(c, 1, s, str_len(s));
+}
+
+# take one whole frame from the read buffer
+# ---
+# ret: 1 a message is in out, 2 a frame was consumed with no message yet, 0 more bytes needed, -1 closed
+fun take(c: *Conn, out: *Buf) i64 {
+    val avail: usize = c.rbuf.len - c.rpos;
+    if (avail < 2) { ret 0; }
+    val p:   *u8   = ?c.rbuf.data[c.rpos];
+    val b0:  u8    = p[0];
+    val b1:  u8    = p[1];
+    var hdr: usize = 2;
+    var n:   usize = (b1 & 0x7f)::usize;
+    if (n == 126) {
+        if (avail < 4) { ret 0; }
+        n   = (p[2]::usize << 8) | p[3]::usize;
+        hdr = 4;
+    }
+    or (n == 127) {
+        if (avail < 10) { ret 0; }
+        n = 0;
+        var i: usize = 2;
+        for (i < 10) {
+            n = (n << 8) | p[i]::usize;
+            i = i + 1;
+        }
+        hdr = 10;
+    }
+    val masked: bool = (b1 & 0x80) != 0;
+    if (masked)          { hdr = hdr + 4; }
+    if (avail < hdr + n) { ret 0; }
+    val op:      u8   = b0 & 0x0f;
+    val last:    bool = (b0 & 0x80) != 0;
+    val payload: *u8  = ?p[hdr];
+    if (masked) {
+        var i: usize = 0;
+        for (i < n) {
+            payload[i] = payload[i] ^ p[hdr - 4 + (i & 3)];
+            i          = i + 1;
+        }
+    }
+    c.rpos = c.rpos + hdr + n;
+    if (op == 8) { ret -1; }
+    if (op == 9) {
+        send(c, 10, payload, n);
+        ret 2;
+    }
+    if (op == 10) { ret 2; }
+    buf.bytes(?c.frag, payload, n);
+    if (!last) { ret 2; }
+    buf.clear(out);
+    buf.bytes(out, c.frag.data, c.frag.len);
+    buf.clear(?c.frag);
+    ret 1;
+}
+
+# wait until deadline_ms (on now_ms's clock) for the next message
+# ---
+# ret: 1 with the message in out, 0 when the deadline passed, -1 when the connection is gone
+pub fun recv(c: *Conn, out: *Buf, deadline_ms: i64) i64 {
+    if (!c.live) { ret -1; }
+    for {
+        val got: i64 = take(c, out);
+        if (got == 1) { ret 1; }
+        if (got == 2) { cnt; }
+        if (got < 0) {
+            close(c);
+            ret -1;
+        }
+        # everything buffered is consumed or partial: drop what was read past
+        if (c.rpos > 0) {
+            val rest: usize = c.rbuf.len - c.rpos;
+            if (rest > 0) { memory.move[u8](c.rbuf.data, ?c.rbuf.data[c.rpos], rest); }
+            c.rbuf.len = rest;
+            c.rpos     = 0;
+            if (c.rbuf.data != nil) { c.rbuf.data[rest] = 0; }
+        }
+        val left: i64 = deadline_ms - now_ms();
+        if (left <= 0) { ret 0; }
+        val n: i64 = read_some(?c.stream, ?c.rbuf, left);
+        if (n < 0) {
+            close(c);
+            ret -1;
+        }
+    }
+    ret 0;
+}

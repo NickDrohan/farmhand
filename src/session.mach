@@ -1,0 +1,565 @@
+# a live session: one browser process that outlives the command that started it, and the
+# small state file later commands read to find it again and carry on where the last stopped
+
+use farmhand.buf;
+use farmhand.buf.Buf;
+use farmhand.json;
+use farmhand.ws;
+use A: std.allocator;
+use std.chrono.date;
+use std.chrono.time;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.net.ip;
+use std.net.tcp;
+use std.process.env;
+use std.process.exec;
+use system_os: std.system.os;
+use std.text.parse;
+use std.text.string.str_free;
+use std.types.bool.bool;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.string.str_starts_with;
+
+pub val CHROME: str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+
+pub val SHOTS_ALL:  i64 = 0;
+pub val SHOTS_FAIL: i64 = 1;
+pub val SHOTS_NONE: i64 = 2;
+
+pub rec Session {
+    a:    *A.Allocator;
+    name: Buf;
+    # the farmhand folder, this session's folder under it, and where its evidence goes
+    root:    Buf;
+    dir:     Buf;
+    run_dir: Buf;
+    # the browser process and its loopback debugging port
+    pid:  i64;
+    pgid: i64;
+    port: i64;
+    # steps run so far and how many failed
+    n:     i64;
+    fails: i64;
+    # the pointer, the buttons held (1 left, 2 right, 4 middle) and the modifier keys held
+    mx:      i64;
+    my:      i64;
+    buttons: i64;
+    mods:    i64;
+    # console events up to here were already reported
+    seen_us: i64;
+    headed:  i64;
+    shots:   i64;
+    cursor:  i64;
+    width:   i64;
+    height:  i64;
+    # why the last operation failed
+    fail: Buf;
+}
+
+pub fun sleep_ms(ms: i64) {
+    if (ms > 0) { system_os.sleep(ms * 1000000); }
+}
+
+# the farmhand folder: $FARMHAND_HOME, or farmhand under the home directory
+pub fun root_dir(a: *A.Allocator, out: *Buf) bool {
+    var tmp: [1024]u8;
+    val set: res[opt[usize], env.EnvError] = env.get("FARMHAND_HOME", ?tmp[0], 1024);
+    if (sel set.err) { ret 0; }
+    if (sel set.ok.some) {
+        val len: usize = set.ok.some;
+        if (len > 0 && len < 1024) {
+            buf.text(out, ?tmp[0]);
+            ret 1;
+        }
+    }
+    val home: res[opt[usize], env.EnvError] = env.get("HOME", ?tmp[0], 1024);
+    if (sel home.err)         { ret 0; }
+    if (sel home.ok.none)     { ret 0; }
+    if (home.ok.some >= 1024) { ret 0; }
+    buf.text(out, ?tmp[0]);
+    buf.text(out, "/farmhand");
+    ret 1;
+}
+
+pub fun name_ok(name: str) bool {
+    val n: usize = str_len(name);
+    if (n == 0 || n > 48) { ret 0; }
+    var i: usize = 0;
+    for (i < n) {
+        val c:    u8   = name[i];
+        val fine: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || (c == '.' && i > 0);
+        if (!fine) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# set the paths of the session called name under root; nothing is read or created
+pub fun init(s: *Session, a: *A.Allocator, root: str, name: str) {
+    s.a       = a;
+    s.name    = buf.make(a);
+    s.root    = buf.make(a);
+    s.dir     = buf.make(a);
+    s.run_dir = buf.make(a);
+    s.fail    = buf.make(a);
+    buf.text(?s.name, name);
+    buf.text(?s.root, root);
+    buf.text(?s.dir, root);
+    buf.text(?s.dir, "/.sessions/");
+    buf.text(?s.dir, name);
+    s.pid     = 0;
+    s.pgid    = 0;
+    s.port    = 0;
+    s.n       = 0;
+    s.fails   = 0;
+    s.mx      = 0;
+    s.my      = 0;
+    s.buttons = 0;
+    s.mods    = 0;
+    s.seen_us = 0;
+    s.headed  = 0;
+    s.shots   = SHOTS_ALL;
+    s.cursor  = 1;
+    s.width   = 1280;
+    s.height  = 800;
+}
+
+fun state_path(s: *Session, out: *Buf) {
+    buf.text(out, buf.cstr(?s.dir));
+    buf.text(out, "/state");
+}
+
+fun field(out: *Buf, key: str, v: i64) {
+    buf.text(out, key);
+    buf.byte(out, ' ');
+    buf.int(out, v);
+    buf.byte(out, '\n');
+}
+
+pub fun save(s: *Session) bool {
+    var t: Buf = buf.make(s.a);
+    field(?t, "pid", s.pid);
+    field(?t, "pgid", s.pgid);
+    field(?t, "port", s.port);
+    field(?t, "n", s.n);
+    field(?t, "fails", s.fails);
+    field(?t, "mx", s.mx);
+    field(?t, "my", s.my);
+    field(?t, "buttons", s.buttons);
+    field(?t, "mods", s.mods);
+    field(?t, "seen_us", s.seen_us);
+    field(?t, "headed", s.headed);
+    field(?t, "shots", s.shots);
+    field(?t, "cursor", s.cursor);
+    field(?t, "width", s.width);
+    field(?t, "height", s.height);
+    buf.text(?t, "run_dir ");
+    buf.text(?t, buf.cstr(?s.run_dir));
+    buf.byte(?t, '\n');
+    var p: Buf = buf.make(s.a);
+    state_path(s, ?p);
+    val wrote: err[fs.FsError] = fs.write_bytes(buf.cstr(?p), t.data, t.len, 0o600);
+    A.deallocate[u8](s.a, t.data, t.cap);
+    A.deallocate[u8](s.a, p.data, p.cap);
+    ret !sel wrote.err;
+}
+
+fun number(text: str) i64 {
+    val r: res[i64, parse.ParseError] = parse.parse_i64(text, 10);
+    if (sel r.err) { ret 0; }
+    ret r.ok;
+}
+
+# read the state file of a session set up with init
+# ---
+# ret: whether the session exists
+pub fun load(s: *Session) bool {
+    var p: Buf = buf.make(s.a);
+    state_path(s, ?p);
+    val read: res[str, fs.FsError] = fs.read_string(s.a, buf.cstr(?p));
+    if (sel read.err) { ret 0; }
+    val text: str = read.ok;
+    fin { str_free(s.a, text); }
+    var i:    usize = 0;
+    val n:    usize = str_len(text);
+    var line: Buf   = buf.make(s.a);
+    for (i <= n) {
+        if (i < n && text[i] != '\n') {
+            buf.byte(?line, text[i]);
+            i = i + 1;
+            cnt;
+        }
+        i = i + 1;
+        val l: str = buf.cstr(?line);
+        if (str_starts_with(l, "pid "))     { s.pid = number(?l[4]); }
+        or (str_starts_with(l, "pgid "))    { s.pgid = number(?l[5]); }
+        or (str_starts_with(l, "port "))    { s.port = number(?l[5]); }
+        or (str_starts_with(l, "n "))       { s.n = number(?l[2]); }
+        or (str_starts_with(l, "fails "))   { s.fails = number(?l[6]); }
+        or (str_starts_with(l, "mx "))      { s.mx = number(?l[3]); }
+        or (str_starts_with(l, "my "))      { s.my = number(?l[3]); }
+        or (str_starts_with(l, "buttons ")) { s.buttons = number(?l[8]); }
+        or (str_starts_with(l, "mods "))    { s.mods = number(?l[5]); }
+        or (str_starts_with(l, "seen_us ")) { s.seen_us = number(?l[8]); }
+        or (str_starts_with(l, "headed "))  { s.headed = number(?l[7]); }
+        or (str_starts_with(l, "shots "))   { s.shots = number(?l[6]); }
+        or (str_starts_with(l, "cursor "))  { s.cursor = number(?l[7]); }
+        or (str_starts_with(l, "width "))   { s.width = number(?l[6]); }
+        or (str_starts_with(l, "height "))  { s.height = number(?l[7]); }
+        or (str_starts_with(l, "run_dir ")) {
+            buf.clear(?s.run_dir);
+            buf.text(?s.run_dir, ?l[8]);
+        }
+        buf.clear(?line);
+    }
+    ret s.port > 0;
+}
+
+# whether the session's browser still answers on its debugging port
+pub fun alive(s: *Session) bool {
+    if (s.port <= 0) { ret 0; }
+    var body: Buf = buf.make(s.a);
+    ret ws.http_get(s.a, s.port::u16, "/json/version", ?body);
+}
+
+fun two(out: *Buf, v: i64) {
+    if (v < 10) { buf.byte(out, '0'); }
+    buf.int(out, v);
+}
+
+# a sortable UTC timestamp, 20261222-203000
+pub fun stamp(out: *Buf) {
+    val now: time.Clock = time.now();
+    if (sel now.err) {
+        buf.text(out, "00000000-000000");
+        ret;
+    }
+    val d: date.Datetime = date.datetime_from_time(now.ok);
+    buf.int(out, d.year);
+    two(out, d.month);
+    two(out, d.day);
+    buf.byte(out, '-');
+    two(out, d.hour);
+    two(out, d.minute);
+    two(out, d.second);
+}
+
+# a loopback port nothing is listening on
+fun free_port() i64 {
+    val l: res[tcp.Listener, io_error.Error] = tcp.listen(ip.endpoint(127, 0, 0, 1, 0), 1);
+    if (sel l.err) { ret 0; }
+    var ln: tcp.Listener                     = l.ok;
+    val ep: res[ip.Endpoint, io_error.Error] = tcp.listener_local_endpoint(?ln);
+    tcp.listener_close(?ln);
+    if (sel ep.err) { ret 0; }
+    ret ep.ok.port::i64;
+}
+
+fun why(s: *Session, a: str, b: str) bool {
+    buf.clear(?s.fail);
+    buf.text(?s.fail, a);
+    buf.text(?s.fail, b);
+    ret 0;
+}
+
+# start the browser for a session set up with init, wait until it answers, and save its state
+pub fun launch(s: *Session, chrome: str) bool {
+    val a:      *A.Allocator              = s.a;
+    val exists: res[bool, io_error.Error] = fs.is_file(chrome);
+    if (sel exists.err) { ret why(s, "cannot look for the browser at ", chrome); }
+    if (!exists.ok)     { ret why(s, "no browser at ", chrome); }
+
+    var profile: Buf = buf.make(a);
+    buf.text(?profile, buf.cstr(?s.dir));
+    buf.text(?profile, "/profile");
+    val made: err[fs.FsError] = fs.create_dir_all(a, buf.cstr(?profile), 0o700);
+    if (sel made.err) { ret why(s, "cannot create ", buf.cstr(?profile)); }
+
+    if (s.run_dir.len == 0) {
+        buf.text(?s.run_dir, buf.cstr(?s.root));
+        buf.text(?s.run_dir, "/runs/");
+        stamp(?s.run_dir);
+        buf.byte(?s.run_dir, '-');
+        buf.text(?s.run_dir, buf.cstr(?s.name));
+    }
+    val run_made: err[fs.FsError] = fs.create_dir_all(a, buf.cstr(?s.run_dir), 0o755);
+    if (sel run_made.err) { ret why(s, "cannot create ", buf.cstr(?s.run_dir)); }
+
+    s.port = free_port();
+    if (s.port == 0) { ret why(s, "no free loopback port", ""); }
+
+    var arg_port: Buf = buf.make(a);
+    buf.text(?arg_port, "--remote-debugging-port=");
+    buf.int(?arg_port, s.port);
+    var arg_dir: Buf = buf.make(a);
+    buf.text(?arg_dir, "--user-data-dir=");
+    buf.text(?arg_dir, buf.cstr(?profile));
+    var arg_size: Buf = buf.make(a);
+    buf.text(?arg_size, "--window-size=");
+    buf.int(?arg_size, s.width);
+    buf.byte(?arg_size, ',');
+    buf.int(?arg_size, s.height);
+
+    var argv: [40]*u8;
+    var n:    usize = 0;
+    argv[n] = chrome;
+    n       = n + 1;
+    argv[n] = buf.cstr(?arg_port);
+    n       = n + 1;
+    argv[n] = buf.cstr(?arg_dir);
+    n       = n + 1;
+    argv[n] = buf.cstr(?arg_size);
+    n       = n + 1;
+    if (s.headed == 0) {
+        argv[n] = "--headless=new";
+        n       = n + 1;
+    }
+    argv[n] = "--no-first-run";
+    n       = n + 1;
+    argv[n] = "--no-default-browser-check";
+    n       = n + 1;
+    # no keychain prompt on the Mac's screen, and no saved-password store
+    argv[n] = "--use-mock-keychain";
+    n       = n + 1;
+    argv[n] = "--password-store=basic";
+    n       = n + 1;
+    # a page nobody is looking at must keep running its timers and frames
+    argv[n] = "--disable-background-timer-throttling";
+    n       = n + 1;
+    argv[n] = "--disable-backgrounding-occluded-windows";
+    n       = n + 1;
+    argv[n] = "--disable-renderer-backgrounding";
+    n       = n + 1;
+    argv[n] = "--disable-features=Translate,MediaRouter,OptimizationHints,PaintHolding,GlobalMediaControls,HttpsUpgrades,LensOverlay,CertificateTransparencyComponentUpdater,DestroyProfileOnBrowserClose";
+    n       = n + 1;
+    # a test browser does nothing on its own: no updates, sync, extensions or prompts,
+    # and no "this Chrome is out of date" page opening beside the one under test
+    argv[n] = "--disable-background-networking";
+    n       = n + 1;
+    argv[n] = "--disable-component-update";
+    n       = n + 1;
+    argv[n] = "--disable-default-apps";
+    n       = n + 1;
+    argv[n] = "--disable-extensions";
+    n       = n + 1;
+    argv[n] = "--disable-sync";
+    n       = n + 1;
+    argv[n] = "--metrics-recording-only";
+    n       = n + 1;
+    argv[n] = "--disable-search-engine-choice-screen";
+    n       = n + 1;
+    argv[n] = "--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT";
+    n       = n + 1;
+    argv[n] = "--disable-prompt-on-repost";
+    n       = n + 1;
+    argv[n] = "--disable-popup-blocking";
+    n       = n + 1;
+    # input arrives faster than a person's would, and must not be throttled or flagged as a hang
+    argv[n] = "--disable-ipc-flooding-protection";
+    n       = n + 1;
+    argv[n] = "--disable-hang-monitor";
+    n       = n + 1;
+    argv[n] = "--allow-pre-commit-input";
+    n       = n + 1;
+    # development servers on the farm commonly use self-signed certificates
+    argv[n] = "--ignore-certificate-errors";
+    n       = n + 1;
+    argv[n] = "about:blank";
+    n       = n + 1;
+    argv[n] = nil;
+
+    var log_path: Buf = buf.make(a);
+    buf.text(?log_path, buf.cstr(?s.dir));
+    buf.text(?log_path, "/browser.log");
+    val log: res[fs.File, io_error.Error] = fs.create(buf.cstr(?log_path), 0o600);
+    if (sel log.err) { ret why(s, "cannot create ", buf.cstr(?log_path)); }
+    var log_file: fs.File                      = log.ok;
+    val null:     res[fs.File, io_error.Error] = fs.open("/dev/null");
+    if (sel null.err) {
+        fs.close(?log_file);
+        ret why(s, "cannot open /dev/null", "");
+    }
+    var null_file: fs.File = null.ok;
+
+    # detached: the browser leads its own session, so it survives this command and the
+    # SSH login that ran it; all three streams are redirected so that login can end
+    var o: exec.SpawnOptions = exec.spawn_options();
+    o.detached = 1;
+    o.stdin    = null_file.handle.value;
+    o.stdout   = log_file.handle.value;
+    o.stderr   = log_file.handle.value;
+    val spawned: res[exec.Child, exec.Error] = exec.spawn_with_options(chrome, ?argv[0], system_os.Environment.inherit{}, o);
+    fs.close(?log_file);
+    fs.close(?null_file);
+    if (sel spawned.err) { ret why(s, "cannot start the browser: ", exec.error_message(spawned.err)); }
+    s.pid  = spawned.ok.pid;
+    s.pgid = spawned.ok.pgid;
+
+    val deadline: i64 = ws.now_ms() + 30000;
+    for (!alive(s)) {
+        val gone: res[opt[exec.ExitStatus], exec.Error] = exec.try_wait(spawned.ok);
+        if (sel gone.err)     { ret why(s, "lost track of the browser process", ""); }
+        if (sel gone.ok.some) { ret why(s, "the browser exited at once; see ", buf.cstr(?log_path)); }
+        if (ws.now_ms() > deadline) {
+            exec.terminate_group(spawned.ok);
+            ret why(s, "the browser did not open its debugging port; see ", buf.cstr(?log_path));
+        }
+        sleep_ms(100);
+    }
+    if (!save(s)) { ret why(s, "cannot write the session state in ", buf.cstr(?s.dir)); }
+    ret 1;
+}
+
+# the debugger path of the page to drive: the first page target the browser lists, which
+# is the one most recently opened or brought forward, so a popup is followed
+pub fun page_path(s: *Session, out: *Buf) bool {
+    var body: Buf = buf.make(s.a);
+    if (!ws.http_get(s.a, s.port::u16, "/json/list", ?body)) { ret 0; }
+    var d: json.Doc = json.read(s.a, body.data, body.len);
+    if (!json.ok(?d)) { ret 0; }
+    var t: i64 = json.first(?d, 0);
+    for (t != json.NONE) {
+        if (json.text_is(?d, json.get(?d, t, "type"), "page")) {
+            var url: Buf = buf.make(s.a);
+            json.text(?d, json.get(?d, t, "url"), ?url);
+            if (!str_starts_with(buf.cstr(?url), "devtools://")) {
+                buf.text(out, "/devtools/page/");
+                json.text(?d, json.get(?d, t, "id"), out);
+                ret 1;
+            }
+        }
+        t = json.next(?d, t);
+    }
+    ret 0;
+}
+
+# close the browser, write the report and forget the session
+pub fun stop(s: *Session) {
+    val a: *A.Allocator = s.a;
+    # ask politely over the browser-level socket
+    var body: Buf = buf.make(a);
+    if (ws.http_get(a, s.port::u16, "/json/version", ?body)) {
+        var d:   json.Doc = json.read(a, body.data, body.len);
+        var url: Buf      = buf.make(a);
+        json.text(?d, json.get(?d, 0, "webSocketDebuggerUrl"), ?url);
+        var slash: usize = 5;
+        for (slash < url.len && url.data[slash] != '/') { slash = slash + 1; }
+        if (url.len > 5 && slash < url.len) {
+            var c: ws.Conn;
+            if (ws.open(?c, a, s.port::u16, ?url.data[slash])) {
+                ws.send_text(?c, "{\"id\":1,\"method\":\"Browser.close\"}");
+                var msg: Buf = buf.make(a);
+                ws.recv(?c, ?msg, ws.now_ms() + 2000);
+                ws.close(?c);
+            }
+        }
+    }
+    val deadline: i64 = ws.now_ms() + 5000;
+    for (alive(s) && ws.now_ms() < deadline) { sleep_ms(100); }
+    if (s.pid > 0 && alive(s)) { exec.terminate_group(exec.Child{pid: s.pid, pgid: s.pgid}); }
+    sleep_ms(300);
+
+    var profile: Buf = buf.make(a);
+    buf.text(?profile, buf.cstr(?s.dir));
+    var tries: i64 = 0;
+    for (tries < 10) {
+        val gone: err[fs.FsError] = fs.remove_all(a, buf.cstr(?profile));
+        if (!sel gone.err) { brk; }
+        sleep_ms(200);
+        tries = tries + 1;
+    }
+}
+
+# the names of every session with a state file
+pub fun names(a: *A.Allocator, root: str, out: *Vector[str]) {
+    var dir: Buf = buf.make(a);
+    buf.text(?dir, root);
+    buf.text(?dir, "/.sessions");
+    var listing: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(a, buf.cstr(?dir));
+    if (sel listing.err) { ret; }
+    var i: usize = 0;
+    for (i < vector.length[fs.Listed](?listing.ok)) {
+        val got: opt[*fs.Listed] = vector.get[fs.Listed](?listing.ok, i);
+        i = i + 1;
+        if (sel got.none) { cnt; }
+        val e: *fs.Listed = got.some;
+        if (sel e.name) {
+            var copy: Buf = buf.make(a);
+            buf.text(?copy, e.name);
+            if (name_ok(buf.cstr(?copy))) { vector.push[str](out, buf.cstr(?copy)); }
+        }
+    }
+}
+
+# the url and title of the page a session is on, as JSON members led by a comma
+pub fun page_info(s: *Session, out: *Buf) {
+    var body: Buf = buf.make(s.a);
+    if (!ws.http_get(s.a, s.port::u16, "/json/list", ?body)) { ret; }
+    var d: json.Doc = json.read(s.a, body.data, body.len);
+    if (!json.ok(?d)) { ret; }
+    var t: i64 = json.first(?d, 0);
+    for (t != json.NONE) {
+        if (json.text_is(?d, json.get(?d, t, "type"), "page")) {
+            buf.text(out, ",\"url\":");
+            json.raw(?d, json.get(?d, t, "url"), out);
+            buf.text(out, ",\"title\":");
+            json.raw(?d, json.get(?d, t, "title"), out);
+            ret;
+        }
+        t = json.next(?d, t);
+    }
+}
+
+# gather the run's step log into report.json
+# ---
+# ret: whether the report was written
+pub fun report(s: *Session, out_path: *Buf) bool {
+    val a:   *A.Allocator = s.a;
+    var log: Buf          = buf.make(a);
+    buf.text(?log, buf.cstr(?s.run_dir));
+    buf.text(?log, "/steps.ndjson");
+    var r: Buf = buf.make(a);
+    buf.text(?r, "{\"ok\":");
+    if (s.fails == 0) { buf.text(?r, "true"); }
+    or                { buf.text(?r, "false"); }
+    buf.text(?r, ",\"session\":");
+    buf.jtext(?r, buf.cstr(?s.name));
+    buf.text(?r, ",\"runDir\":");
+    buf.jtext(?r, buf.cstr(?s.run_dir));
+    buf.text(?r, ",\"stepsRun\":");
+    buf.int(?r, s.n);
+    buf.text(?r, ",\"failed\":");
+    buf.int(?r, s.fails);
+    buf.text(?r, ",\"steps\":[");
+    val read: res[str, fs.FsError] = fs.read_string(a, buf.cstr(?log));
+    if (sel read.ok) {
+        val text:          str   = read.ok;
+        val n:             usize = str_len(text);
+        var i:             usize = 0;
+        var first:         bool  = 1;
+        var at_line_start: bool  = 1;
+        for (i < n) {
+            if (text[i] == '\n') { at_line_start = 1; }
+            or {
+                if (at_line_start && !first) { buf.byte(?r, ','); }
+                at_line_start = 0;
+                first         = 0;
+                buf.byte(?r, text[i]);
+            }
+            i = i + 1;
+        }
+    }
+    buf.text(?r, "]}\n");
+    buf.text(out_path, buf.cstr(?s.run_dir));
+    buf.text(out_path, "/report.json");
+    val wrote: err[fs.FsError] = fs.write_bytes(buf.cstr(out_path), r.data, r.len, 0o644);
+    ret !sel wrote.err;
+}

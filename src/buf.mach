@@ -1,0 +1,144 @@
+# a growable byte buffer that is always NUL-terminated, so it reads as a str at any time
+
+use A: std.allocator;
+use std.allocator.page;
+use std.memory;
+use std.system.panic.panic;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+
+pub rec Buf {
+    data: *u8;
+    len:  usize;
+    cap:  usize;
+    a:    *A.Allocator;
+}
+
+# an empty buffer that allocates from a on first use
+pub fun make(a: *A.Allocator) Buf {
+    ret Buf{data: nil, len: 0, cap: 0, a: a};
+}
+
+# room for need more bytes plus the terminator
+pub fun reserve(b: *Buf, need: usize) {
+    if (b.len + need + 1 <= b.cap) { ret; }
+    var cap: usize = b.cap * 2;
+    if (cap < 256) { cap = 256; }
+    for (cap < b.len + need + 1) { cap = cap * 2; }
+    val r: res[*u8, A.Error] = A.reallocate[u8](b.a, b.data, b.cap, cap);
+    if (sel r.err) {
+        panic("farmhand: out of memory\n");
+        ret;
+    }
+    b.data        = r.ok;
+    b.cap         = cap;
+    b.data[b.len] = 0;
+}
+
+pub fun byte(b: *Buf, c: u8) {
+    reserve(b, 1);
+    b.data[b.len] = c;
+    b.len         = b.len + 1;
+    b.data[b.len] = 0;
+}
+
+pub fun bytes(b: *Buf, p: *u8, n: usize) {
+    if (n == 0) { ret; }
+    reserve(b, n);
+    memory.copy[u8](?b.data[b.len], p, n);
+    b.len         = b.len + n;
+    b.data[b.len] = 0;
+}
+
+pub fun text(b: *Buf, s: str) {
+    if (s == nil) { ret; }
+    bytes(b, s, str_len(s));
+}
+
+# decimal
+pub fun int(b: *Buf, v: i64) {
+    var tmp: [24]u8;
+    var n:   usize = 0;
+    var neg: u1    = v < 0;
+    # work in negatives so the minimum i64 needs no special case
+    var x: i64 = v;
+    if (!neg) { x = 0 - v; }
+    if (x == 0) {
+        byte(b, '0');
+        ret;
+    }
+    for (x != 0) {
+        val d: i64 = 0 - (x % 10);
+        tmp[n] = '0' + d::u8;
+        n      = n + 1;
+        x      = x / 10;
+    }
+    if (neg) { byte(b, '-'); }
+    for (n > 0) {
+        n = n - 1;
+        byte(b, tmp[n]);
+    }
+}
+
+val HEX: [16]u8 = "0123456789abcdef";
+
+# a JSON string literal, quotes included
+pub fun jstr(b: *Buf, p: *u8, n: usize) {
+    byte(b, '"');
+    var i: usize = 0;
+    for (i < n) {
+        val c: u8 = p[i];
+        if (c == '"')  { text(b, "\\\""); }
+        or (c == '\\') { text(b, "\\\\"); }
+        or (c == '\n') { text(b, "\\n"); }
+        or (c == '\r') { text(b, "\\r"); }
+        or (c == '\t') { text(b, "\\t"); }
+        or (c < 0x20) {
+            text(b, "\\u00");
+            byte(b, HEX[(c >> 4)::usize]);
+            byte(b, HEX[(c & 0x0f)::usize]);
+        }
+        or { byte(b, c); }
+        i = i + 1;
+    }
+    byte(b, '"');
+}
+
+pub fun jtext(b: *Buf, s: str) {
+    if (s == nil) {
+        text(b, "\"\"");
+        ret;
+    }
+    jstr(b, s, str_len(s));
+}
+
+# the contents as a str; valid until the next append
+pub fun cstr(b: *Buf) str {
+    if (b.data == nil) { ret ""; }
+    ret b.data;
+}
+
+pub fun clear(b: *Buf) {
+    b.len = 0;
+    if (b.data != nil) { b.data[0] = 0; }
+}
+
+test int__renders {
+    var a:    A.Allocator;
+    val made: err[A.Error] = page.make(?a);
+    if (sel made.err) { ret 1; }
+    var b: Buf = make(?a);
+    int(?b, 0);
+    byte(?b, ' ');
+    int(?b, -1205);
+    byte(?b, ' ');
+    int(?b, 9223372036854775807);
+    if (!str_equals(cstr(?b), "0 -1205 9223372036854775807")) { ret 2; }
+    clear(?b);
+    jtext(?b, "a\"b\n");
+    if (!str_equals(cstr(?b), "\"a\\\"b\\n\"")) { ret 3; }
+}

@@ -1,0 +1,57 @@
+# base64 decoding (RFC 4648), for the image bytes a browser returns inside JSON
+
+use farmhand.buf;
+use farmhand.buf.Buf;
+use A: std.allocator;
+use std.allocator.page;
+use std.types.error.err;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+
+fun sextet(c: u8) i64 {
+    if (c >= 'A' && c <= 'Z') { ret (c - 'A')::i64; }
+    if (c >= 'a' && c <= 'z') { ret (c - 'a')::i64 + 26; }
+    if (c >= '0' && c <= '9') { ret (c - '0')::i64 + 52; }
+    if (c == '+' || c == '-') { ret 62; }
+    if (c == '/' || c == '_') { ret 63; }
+    ret -1;
+}
+
+# append the bytes n characters of p encode; padding and stray characters are skipped
+pub fun decode(p: *u8, n: usize, out: *Buf) {
+    buf.reserve(out, n / 4 * 3 + 3);
+    var acc:  u32   = 0;
+    var bits: u32   = 0;
+    var i:    usize = 0;
+    for (i < n) {
+        val v: i64 = sextet(p[i]);
+        i = i + 1;
+        if (v < 0) { cnt; }
+        acc  = (acc << 6) | v::u32;
+        bits = bits + 6;
+        if (bits >= 8) {
+            bits = bits - 8;
+            buf.byte(out, ((acc >> bits) & 0xff)::u8);
+        }
+    }
+}
+
+test decode__padding {
+    var a:    A.Allocator;
+    val made: err[A.Error] = page.make(?a);
+    if (sel made.err) { ret 1; }
+    var b:   Buf = buf.make(?a);
+    val one: str = "Zg==";
+    decode(one, str_len(one), ?b);
+    if (!str_equals(buf.cstr(?b), "f")) { ret 2; }
+    buf.clear(?b);
+    val six: str = "Zm9vYmFy";
+    decode(six, str_len(six), ?b);
+    if (!str_equals(buf.cstr(?b), "foobar")) { ret 3; }
+    buf.clear(?b);
+    val five: str = "Zm9vYmE=";
+    decode(five, str_len(five), ?b);
+    if (!str_equals(buf.cstr(?b), "fooba") || b.len != 5) { ret 4; }
+}

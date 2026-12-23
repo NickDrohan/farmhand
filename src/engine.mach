@@ -1,0 +1,1183 @@
+# the step engine: each step is carried out as real pointer and key events sent to the
+# browser's input pipeline. a selector only ever says where to point; whether the click
+# works is decided by the page, exactly as it would be for a person
+
+use farmhand.b64;
+use farmhand.buf;
+use farmhand.buf.Buf;
+use farmhand.cdp;
+use farmhand.json;
+use farmhand.keys;
+use farmhand.session;
+use farmhand.session.Session;
+use farmhand.ws;
+use A:        std.allocator;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.print;
+use std.types.bool.bool;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+
+#[embed("page.js")]
+val PAGE_JS: [_]u8;
+
+val N_ACTIONS: usize          = 23;
+val ACTIONS:   [N_ACTIONS]str = [N_ACTIONS]str{
+    "goto", "reload", "back", "click", "dblclick", "rightclick", "hover", "move", "moveby",
+    "mousedown", "mouseup", "drag", "type", "press", "keydown", "keyup", "hold", "scroll",
+    "wait", "shot", "expect", "eval", "snapshot",
+};
+pub val ACTION_LIST: str = "goto, reload, back, click, dblclick, rightclick, hover, move, moveby, mousedown, mouseup, drag, type, press, keydown, keyup, hold, scroll, wait, shot, expect, eval, snapshot, viewport";
+
+pub rec Eng {
+    # a holds what lives as long as the connection; t is scratch the caller may reset between batches
+    a: *A.Allocator;
+    t: *A.Allocator;
+    s: *Session;
+    c: cdp.Cdp;
+    # the in-page helper's last answer and its parse
+    jtxt: Buf;
+    jd:   json.Doc;
+    # why the current step failed, and the fields it adds to its record (each led by a comma)
+    err:   Buf;
+    extra: Buf;
+    # one line per step on stderr as it runs
+    narrate: bool;
+}
+
+rec Pt {
+    x:        i64;
+    y:        i64;
+    by_sel:   bool;
+    obscured: bool;
+    disabled: bool;
+}
+
+fun fail(e: *Eng, a: str, b: str) bool {
+    buf.clear(?e.err);
+    buf.text(?e.err, a);
+    buf.text(?e.err, b);
+    ret 0;
+}
+
+fun fail_cdp(e: *Eng) bool {
+    buf.clear(?e.err);
+    buf.text(?e.err, buf.cstr(?e.c.fail));
+    ret 0;
+}
+
+# connect to the session's current page
+pub fun open(e: *Eng, a: *A.Allocator, t: *A.Allocator, s: *Session) bool {
+    e.a       = a;
+    e.t       = t;
+    e.s       = s;
+    e.jtxt    = buf.make(a);
+    e.jd      = json.Doc{src: nil, len: 0, nodes: nil, count: 0, cap: 0, a: a, pos: 0, bad: 1};
+    e.err     = buf.make(a);
+    e.extra   = buf.make(a);
+    e.narrate = 1;
+    var path: Buf = buf.make(t);
+    if (!session.page_path(s, ?path))                                     { ret fail(e, "the browser has no page open", ""); }
+    if (!cdp.attach(?e.c, a, t, s.port::u16, buf.cstr(?path), s.seen_us)) { ret fail(e, "cannot attach to the page", ""); }
+    ret 1;
+}
+
+pub fun close(e: *Eng) {
+    e.s.seen_us = e.c.last_us;
+    cdp.detach(?e.c);
+}
+
+# evaluate n bytes of JavaScript in the page
+# ---
+# ret: the remote object node ({type, value}) in e.c.doc, or NONE with the reason in e.err
+fun evaluate(e: *Eng, expr: *u8, n: usize, timeout_ms: i64) i64 {
+    var p: Buf = buf.make(e.t);
+    buf.text(?p, "{\"expression\":");
+    buf.jstr(?p, expr, n);
+    buf.text(?p, ",\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true}");
+    val r: i64 = cdp.call(?e.c, "Runtime.evaluate", buf.cstr(?p), timeout_ms);
+    A.deallocate[u8](e.t, p.data, p.cap);
+    if (r == json.NONE) {
+        fail_cdp(e);
+        ret json.NONE;
+    }
+    val d:  *json.Doc = ?e.c.doc;
+    val ex: i64       = json.get(d, r, "exceptionDetails");
+    if (ex != json.NONE) {
+        buf.clear(?e.err);
+        val desc: i64 = json.get2(d, ex, "exception", "description");
+        if (desc != json.NONE) { json.text(d, desc, ?e.err); }
+        or                     { json.text(d, json.get(d, ex, "text"), ?e.err); }
+        ret json.NONE;
+    }
+    ret json.get(d, r, "result");
+}
+
+# run __farmhand.<call> in the page and parse its answer into e.jd, installing the
+# helper first when the page does not have it yet (a fresh document, a new tab)
+fun helper(e: *Eng, call: str, timeout_ms: i64) bool {
+    var x: Buf = buf.make(e.t);
+    buf.text(?x, "window.__farmhand?JSON.stringify(__farmhand.");
+    buf.text(?x, call);
+    buf.text(?x, "):\"__missing__\"");
+    var tries: i64 = 0;
+    for (tries < 2) {
+        val r: i64 = evaluate(e, x.data, x.len, timeout_ms);
+        if (r == json.NONE) { ret 0; }
+        buf.clear(?e.jtxt);
+        json.text(?e.c.doc, json.get(?e.c.doc, r, "value"), ?e.jtxt);
+        if (!str_equals(buf.cstr(?e.jtxt), "__missing__")) {
+            json.free(?e.jd);
+            e.jd = json.read(e.a, e.jtxt.data, e.jtxt.len);
+            if (!json.ok(?e.jd)) { ret fail(e, "the page gave no readable answer to ", call); }
+            ret 1;
+        }
+        var src: Buf = buf.make(e.t);
+        if (e.s.cursor == 0) { buf.text(?src, "window.__farmhand_nocursor=1;"); }
+        buf.bytes(?src, ?PAGE_JS[0], $length_of(PAGE_JS));
+        if (evaluate(e, src.data, src.len, timeout_ms) == json.NONE) { ret 0; }
+        tries = tries + 1;
+    }
+    ret fail(e, "the page helper could not be installed", "");
+}
+
+fun held_button(s: *Session) str {
+    if ((s.buttons & 1) != 0) { ret "left"; }
+    if ((s.buttons & 2) != 0) { ret "right"; }
+    if ((s.buttons & 4) != 0) { ret "middle"; }
+    ret "none";
+}
+
+fun button_mask(name: str) i64 {
+    if (str_equals(name, "right"))  { ret 2; }
+    if (str_equals(name, "middle")) { ret 4; }
+    ret 1;
+}
+
+# one pointer event at (x, y)
+fun mouse(e: *Eng, kind: str, x: i64, y: i64, button: str, buttons: i64, clicks: i64, more: str) bool {
+    var p: Buf = buf.make(e.t);
+    buf.text(?p, "{\"type\":\"");
+    buf.text(?p, kind);
+    buf.text(?p, "\",\"x\":");
+    buf.int(?p, x);
+    buf.text(?p, ",\"y\":");
+    buf.int(?p, y);
+    buf.text(?p, ",\"button\":\"");
+    buf.text(?p, button);
+    buf.text(?p, "\",\"buttons\":");
+    buf.int(?p, buttons);
+    buf.text(?p, ",\"clickCount\":");
+    buf.int(?p, clicks);
+    buf.text(?p, ",\"modifiers\":");
+    buf.int(?p, e.s.mods);
+    buf.text(?p, more);
+    buf.byte(?p, '}');
+    val r: i64 = cdp.call(?e.c, "Input.dispatchMouseEvent", buf.cstr(?p), 10000);
+    A.deallocate[u8](e.t, p.data, p.cap);
+    if (r == json.NONE) { ret fail_cdp(e); }
+    ret 1;
+}
+
+fun abs(v: i64) i64 {
+    if (v < 0) { ret 0 - v; }
+    ret v;
+}
+
+# glide the pointer to (x, y) through intermediate positions, as a hand would
+fun move_to(e: *Eng, x: i64, y: i64) bool {
+    val fx:   i64 = e.s.mx;
+    val fy:   i64 = e.s.my;
+    var span: i64 = abs(x - fx);
+    if (abs(y - fy) > span) { span = abs(y - fy); }
+    # the browser acknowledges one pointer position per frame, so the count of
+    # positions is also the duration: at most a fifth of a second for a long reach
+    var steps: i64 = span / 40;
+    if (steps < 3)  { steps = 3; }
+    if (steps > 12) { steps = 12; }
+    if (span == 0)  { steps = 1; }
+    var i: i64 = 1;
+    for (i <= steps) {
+        val px: i64 = fx + (x - fx) * i / steps;
+        val py: i64 = fy + (y - fy) * i / steps;
+        if (!mouse(e, "mouseMoved", px, py, held_button(e.s), e.s.buttons, 0, "")) { ret 0; }
+        e.s.mx = px;
+        e.s.my = py;
+        i      = i + 1;
+    }
+    ret 1;
+}
+
+fun press_button(e: *Eng, button: str, clicks: i64) bool {
+    e.s.buttons = e.s.buttons | button_mask(button);
+    ret mouse(e, "mousePressed", e.s.mx, e.s.my, button, e.s.buttons, clicks, "");
+}
+
+fun release_button(e: *Eng, button: str, clicks: i64) bool {
+    e.s.buttons = e.s.buttons & ~button_mask(button);
+    ret mouse(e, "mouseReleased", e.s.mx, e.s.my, button, e.s.buttons, clicks, "");
+}
+
+# one key going down or coming up. shifted says the character needs Shift on a US
+# layout, so the event carries the Shift modifier even though no Shift key was pressed
+fun key_event(e: *Eng, k: *keys.Key, down: bool, shifted: bool) bool {
+    if (down && k.mod != 0)  { e.s.mods = e.s.mods | k.mod; }
+    if (!down && k.mod != 0) { e.s.mods = e.s.mods & ~k.mod; }
+    var mods: i64 = e.s.mods;
+    if (shifted) { mods = mods | keys.SHIFT; }
+    val chord:    bool = (e.s.mods & (keys.ALT | keys.CONTROL | keys.META)) != 0;
+    val has_text: bool = down && k.text[0] != 0 && !chord;
+    var p:        Buf  = buf.make(e.t);
+    buf.text(?p, "{\"type\":\"");
+    if (!down)    { buf.text(?p, "keyUp"); }
+    or (has_text) { buf.text(?p, "keyDown"); }
+    or            { buf.text(?p, "rawKeyDown"); }
+    buf.text(?p, "\",\"modifiers\":");
+    buf.int(?p, mods);
+    buf.text(?p, ",\"key\":");
+    buf.jtext(?p, ?k.key[0]);
+    buf.text(?p, ",\"code\":");
+    buf.jtext(?p, ?k.code[0]);
+    buf.text(?p, ",\"windowsVirtualKeyCode\":");
+    buf.int(?p, k.vk);
+    buf.text(?p, ",\"nativeVirtualKeyCode\":");
+    buf.int(?p, k.vk);
+    buf.text(?p, ",\"location\":");
+    buf.int(?p, k.loc);
+    if (has_text) {
+        buf.text(?p, ",\"text\":");
+        buf.jtext(?p, ?k.text[0]);
+        buf.text(?p, ",\"unmodifiedText\":");
+        buf.jtext(?p, ?k.text[0]);
+    }
+    if (down) {
+        val command: str = keys.command(mods, ?k.key[0]);
+        if (command != nil) {
+            buf.text(?p, ",\"commands\":[\"");
+            buf.text(?p, command);
+            buf.text(?p, "\"]");
+        }
+    }
+    buf.byte(?p, '}');
+    val r: i64 = cdp.call(?e.c, "Input.dispatchKeyEvent", buf.cstr(?p), 10000);
+    A.deallocate[u8](e.t, p.data, p.cap);
+    if (r == json.NONE) { ret fail_cdp(e); }
+    ret 1;
+}
+
+fun tap(e: *Eng, k: *keys.Key, hold_ms: i64) bool {
+    if (!key_event(e, k, 1, k.shift)) { ret 0; }
+    cdp.pump(?e.c, hold_ms);
+    ret key_event(e, k, 0, k.shift);
+}
+
+# type text one key at a time; a character with no key on a US layout is inserted as
+# text, the way an input method would deliver it
+fun type_text(e: *Eng, text: *u8, n: usize, delay_ms: i64) bool {
+    var i: usize = 0;
+    for (i < n) {
+        val c:   u8    = text[i];
+        var k:   keys.Key;
+        var len: usize = 1;
+        if (c >= 0xf0)   { len = 4; }
+        or (c >= 0xe0)   { len = 3; }
+        or (c >= 0xc0)   { len = 2; }
+        if (i + len > n) { len = n - i; }
+        if (c == '\n') {
+            keys.lookup("Enter", ?k);
+            if (!tap(e, ?k, 15)) { ret 0; }
+        }
+        or (c == '\t') {
+            keys.lookup("Tab", ?k);
+            if (!tap(e, ?k, 15)) { ret 0; }
+        }
+        or (c < 0x80 && keys.from_char(c, ?k)) {
+            if (!tap(e, ?k, 15)) { ret 0; }
+        }
+        or {
+            var p: Buf = buf.make(e.t);
+            buf.text(?p, "{\"text\":");
+            buf.jstr(?p, ?text[i], len);
+            buf.byte(?p, '}');
+            if (cdp.call(?e.c, "Input.insertText", buf.cstr(?p), 10000) == json.NONE) { ret fail_cdp(e); }
+        }
+        i = i + len;
+        if (delay_ms > 0) { cdp.pump(?e.c, delay_ms); }
+    }
+    ret 1;
+}
+
+# press a chord such as "Shift+Tab" or "ControlOrMeta+A": modifiers down in order, the
+# key down and up, modifiers up in reverse
+fun press_chord(e: *Eng, chord: str) bool {
+    var parts: [6]keys.Key;
+    var count: usize = 0;
+    var part:  Buf   = buf.make(e.t);
+    val n:     usize = str_len(chord);
+    var i:     usize = 0;
+    for (i <= n) {
+        # a '+' separates keys unless it is itself the key: "+", "Shift++"
+        val sep: bool = i < n && chord[i] == '+' && part.len > 0 && i + 1 < n;
+        if (i < n && !sep) {
+            buf.byte(?part, chord[i]);
+            i = i + 1;
+            cnt;
+        }
+        i = i + 1;
+        if (count == 6)                                   { ret fail(e, "too many keys in ", chord); }
+        if (!keys.lookup(buf.cstr(?part), ?parts[count])) { ret fail(e, "unknown key ", buf.cstr(?part)); }
+        count = count + 1;
+        buf.clear(?part);
+    }
+    if (count == 0) { ret fail(e, "no key named in ", chord); }
+    var j: usize = 0;
+    for (j + 1 < count) {
+        if (!key_event(e, ?parts[j], 1, 0)) { ret 0; }
+        j = j + 1;
+    }
+    val last:    *keys.Key = ?parts[count - 1];
+    val shifted: bool      = last.shift && (e.s.mods & keys.SHIFT) == 0;
+    if (!key_event(e, last, 1, shifted)) { ret 0; }
+    cdp.pump(?e.c, 30);
+    if (!key_event(e, last, 0, shifted)) { ret 0; }
+    for (j > 0) {
+        j = j - 1;
+        if (!key_event(e, ?parts[j], 0, 0)) { ret 0; }
+    }
+    ret 1;
+}
+
+# every key named by a string or an array of strings, down or up; up runs in reverse
+fun keys_each(e: *Eng, d: *json.Doc, v: i64, down: bool) bool {
+    var k:    keys.Key;
+    var name: Buf = buf.make(e.t);
+    if (json.kind(d, v) == json.K_STR) {
+        json.text(d, v, ?name);
+        if (!keys.lookup(buf.cstr(?name), ?k)) { ret fail(e, "unknown key ", buf.cstr(?name)); }
+        ret key_event(e, ?k, down, k.shift && down && (e.s.mods & keys.SHIFT) == 0);
+    }
+    if (json.kind(d, v) != json.K_ARR) { ret fail(e, "expected a key name or a list of key names", ""); }
+    val total: i64 = json.count(d, v);
+    var i:     i64 = 0;
+    for (i < total) {
+        var at: i64 = i;
+        if (!down) { at = total - 1 - i; }
+        buf.clear(?name);
+        json.text(d, json.item(d, v, at), ?name);
+        if (!keys.lookup(buf.cstr(?name), ?k)) { ret fail(e, "unknown key ", buf.cstr(?name)); }
+        if (!key_event(e, ?k, down, 0))        { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# resolve a target to a point in the viewport: [x, y], "selector" or {selector, at}.
+# a selector is polled until its element is still and, unless force, really on top there
+fun locate(e: *Eng, d: *json.Doc, target: i64, force: bool, timeout_ms: i64, pt: *Pt) bool {
+    pt.by_sel   = 0;
+    pt.obscured = 0;
+    pt.disabled = 0;
+    val k: u8 = json.kind(d, target);
+    if (k == json.K_ARR) {
+        if (json.count(d, target) != 2) { ret fail(e, "a point is [x, y]", ""); }
+        pt.x = json.int(d, json.item(d, target, 0));
+        pt.y = json.int(d, json.item(d, target, 1));
+        ret 1;
+    }
+    if (k != json.K_STR && k != json.K_OBJ) { ret fail(e, "a target is \"selector\", [x, y] or {\"selector\": ..., \"at\": [dx, dy]}", ""); }
+    var call: Buf = buf.make(e.t);
+    buf.text(?call, "point(");
+    json.raw(d, target, ?call);
+    buf.byte(?call, ')');
+    val deadline: i64 = ws.now_ms() + timeout_ms;
+    var last:     Buf = buf.make(e.t);
+    var box:      Buf = buf.make(e.t);
+    var problem:  Buf = buf.make(e.t);
+    for {
+        if (problem.len > 0 && ws.now_ms() > deadline) { ret fail(e, buf.cstr(?problem), ""); }
+        if (!helper(e, buf.cstr(?call), 10000))        { ret 0; }
+        val j:     *json.Doc = ?e.jd;
+        val fatal: i64       = json.get(j, 0, "fatal");
+        if (fatal != json.NONE) {
+            buf.clear(?e.err);
+            json.text(j, fatal, ?e.err);
+            ret 0;
+        }
+        buf.clear(?problem);
+        if (!json.truthy(j, json.get(j, 0, "found"))) {
+            json.text(j, json.get(j, 0, "problem"), ?problem);
+            buf.clear(?last);
+        }
+        or {
+            buf.clear(?box);
+            json.text(j, json.get(j, 0, "box"), ?box);
+            val still: bool = str_equals(buf.cstr(?box), buf.cstr(?last)) && box.len > 0;
+            buf.clear(?last);
+            buf.text(?last, buf.cstr(?box));
+            val on_top: bool = json.truthy(j, json.get(j, 0, "ok"));
+            pt.x = json.int(j, json.get(j, 0, "x"));
+            pt.y = json.int(j, json.get(j, 0, "y"));
+            if (still && (on_top || force)) {
+                pt.by_sel   = 1;
+                pt.obscured = !on_top;
+                pt.disabled = json.truthy(j, json.get(j, 0, "disabled"));
+                buf.text(?e.extra, ",\"landedOn\":");
+                json.raw(j, json.get(j, 0, "hit"), ?e.extra);
+                if (pt.obscured) { buf.text(?e.extra, ",\"obscured\":true"); }
+                if (pt.disabled) { buf.text(?e.extra, ",\"disabled\":true"); }
+                ret 1;
+            }
+            if (on_top || force) {
+                json.text(j, json.get(j, 0, "selector"), ?problem);
+                buf.text(?problem, " never stopped moving");
+            }
+            or {
+                buf.byte(?problem, '"');
+                json.text(j, json.get(j, 0, "selector"), ?problem);
+                buf.text(?problem, "\" is obscured at (");
+                buf.int(?problem, pt.x);
+                buf.text(?problem, ", ");
+                buf.int(?problem, pt.y);
+                buf.text(?problem, "): a real click there lands on ");
+                json.text(j, json.get(j, 0, "hit"), ?problem);
+                buf.text(?problem, ". Add \"force\": true to click that point anyway.");
+            }
+        }
+        cdp.pump(?e.c, 60);
+    }
+    ret 0;
+}
+
+fun note_at(e: *Eng, x: i64, y: i64) {
+    buf.text(?e.extra, ",\"at\":[");
+    buf.int(?e.extra, x);
+    buf.byte(?e.extra, ',');
+    buf.int(?e.extra, y);
+    buf.byte(?e.extra, ']');
+}
+
+fun step_timeout(d: *json.Doc, step: i64, default_ms: i64) i64 {
+    val t: i64 = json.get(d, step, "timeout");
+    if (t == json.NONE) { ret default_ms; }
+    ret json.int(d, t);
+}
+
+# kind: 0 hover, 1 click, 2 double click, 3 right click
+fun act_pointer(e: *Eng, d: *json.Doc, step: i64, target: i64, kind: i64) bool {
+    var pt:    Pt;
+    val force: bool = json.truthy(d, json.get(d, step, "force"));
+    if (!locate(e, d, target, force, step_timeout(d, step, 10000), ?pt)) { ret 0; }
+    val mods: i64 = json.get(d, step, "modifiers");
+    if (mods != json.NONE && !keys_each(e, d, mods, 1)) { ret 0; }
+    var done:   bool = move_to(e, pt.x, pt.y);
+    var button: Buf  = buf.make(e.t);
+    json.text(d, json.get(d, step, "button"), ?button);
+    if (button.len == 0) { buf.text(?button, "left"); }
+    if (kind == 3) {
+        buf.clear(?button);
+        buf.text(?button, "right");
+    }
+    if (done && kind == 0) { cdp.pump(?e.c, 50); }
+    if (done && kind != 0) {
+        done = press_button(e, buf.cstr(?button), 1);
+        cdp.pump(?e.c, 40);
+        done = release_button(e, buf.cstr(?button), 1) && done;
+    }
+    if (done && kind == 2) {
+        cdp.pump(?e.c, 40);
+        done = press_button(e, buf.cstr(?button), 2);
+        cdp.pump(?e.c, 40);
+        done = release_button(e, buf.cstr(?button), 2) && done;
+    }
+    if (mods != json.NONE && !keys_each(e, d, mods, 0)) { ret 0; }
+    note_at(e, pt.x, pt.y);
+    ret done;
+}
+
+fun drag_event(e: *Eng, kind: str, x: i64, y: i64) bool {
+    var p: Buf = buf.make(e.t);
+    buf.text(?p, "{\"type\":\"");
+    buf.text(?p, kind);
+    buf.text(?p, "\",\"x\":");
+    buf.int(?p, x);
+    buf.text(?p, ",\"y\":");
+    buf.int(?p, y);
+    buf.text(?p, ",\"modifiers\":");
+    buf.int(?p, e.s.mods);
+    buf.text(?p, ",\"data\":");
+    buf.text(?p, buf.cstr(?e.c.drag));
+    buf.byte(?p, '}');
+    if (cdp.call(?e.c, "Input.dispatchDragEvent", buf.cstr(?p), 10000) == json.NONE) { ret fail_cdp(e); }
+    ret 1;
+}
+
+# press on one target, carry to another, let go. when the page starts a native drag
+# (draggable elements, HTML5 drag and drop) the browser hands the drag over and the
+# rest of the gesture is delivered as drag events, ending in a drop
+fun act_drag(e: *Eng, d: *json.Doc, step: i64, v: i64) bool {
+    val from: i64 = json.get(d, v, "from");
+    val to:   i64 = json.get(d, v, "to");
+    if (from == json.NONE || to == json.NONE) { ret fail(e, "drag needs {\"from\": target, \"to\": target}", ""); }
+    val timeout: i64 = step_timeout(d, step, 10000);
+    var a:       Pt;
+    var b:       Pt;
+    if (!locate(e, d, from, json.truthy(d, json.get(d, step, "force")), timeout, ?a)) { ret 0; }
+    buf.clear(?e.extra);
+    # the thing being dragged may itself cover the destination, so no hit test there
+    if (!locate(e, d, to, 1, timeout, ?b)) { ret 0; }
+    buf.clear(?e.extra);
+    if (!move_to(e, a.x, a.y)) { ret 0; }
+    buf.clear(?e.c.drag);
+    if (cdp.call(?e.c, "Input.setInterceptDrags", "{\"enabled\":true}", 5000) == json.NONE) { ret fail_cdp(e); }
+    if (!press_button(e, "left", 1))                                                        { ret 0; }
+    cdp.pump(?e.c, 60);
+    var span: i64 = abs(b.x - a.x);
+    if (abs(b.y - a.y) > span) { span = abs(b.y - a.y); }
+    var steps: i64 = span / 10;
+    if (steps < 12) { steps = 12; }
+    if (steps > 60) { steps = 60; }
+    var native: bool = 0;
+    var i:      i64  = 1;
+    for (i <= steps) {
+        val px: i64 = a.x + (b.x - a.x) * i / steps;
+        val py: i64 = a.y + (b.y - a.y) * i / steps;
+        if (native) {
+            if (!drag_event(e, "dragOver", px, py)) { ret 0; }
+        }
+        or {
+            if (!mouse(e, "mouseMoved", px, py, "left", e.s.buttons, 0, "")) { ret 0; }
+            if (e.c.drag.len == 0 && i <= 3)                                 { cdp.pump(?e.c, 30); }
+            if (e.c.drag.len > 0) {
+                native = 1;
+                if (!drag_event(e, "dragEnter", px, py)) { ret 0; }
+            }
+        }
+        e.s.mx = px;
+        e.s.my = py;
+        i      = i + 1;
+    }
+    cdp.pump(?e.c, 60);
+    var done: bool = 1;
+    if (native) {
+        done        = drag_event(e, "dragOver", b.x, b.y) && drag_event(e, "drop", b.x, b.y);
+        e.s.buttons = e.s.buttons & ~1;
+        # the drop ends the gesture; the release only tells the browser the button is up
+        mouse(e, "mouseReleased", b.x, b.y, "left", e.s.buttons, 1, "");
+    }
+    or { done = release_button(e, "left", 1); }
+    cdp.call(?e.c, "Input.setInterceptDrags", "{\"enabled\":false}", 5000);
+    buf.text(?e.extra, ",\"from\":[");
+    buf.int(?e.extra, a.x);
+    buf.byte(?e.extra, ',');
+    buf.int(?e.extra, a.y);
+    buf.text(?e.extra, "],\"to\":[");
+    buf.int(?e.extra, b.x);
+    buf.byte(?e.extra, ',');
+    buf.int(?e.extra, b.y);
+    buf.byte(?e.extra, ']');
+    if (native) { buf.text(?e.extra, ",\"nativeDrag\":true"); }
+    ret done;
+}
+
+fun wait_load(e: *Eng, loads_before: i64, timeout_ms: i64) bool {
+    val deadline: i64 = ws.now_ms() + timeout_ms;
+    for (e.c.loads == loads_before) {
+        if (ws.now_ms() > deadline) { ret 0; }
+        if (!e.c.sock.live)         { ret 0; }
+        cdp.pump(?e.c, 50);
+    }
+    ret 1;
+}
+
+fun act_goto(e: *Eng, d: *json.Doc, step: i64, v: i64) bool {
+    if (json.kind(d, v) != json.K_STR) { ret fail(e, "goto needs a URL", ""); }
+    val timeout: i64 = step_timeout(d, step, 30000);
+    var p:       Buf = buf.make(e.t);
+    buf.text(?p, "{\"url\":");
+    json.raw(d, v, ?p);
+    buf.byte(?p, '}');
+    e.c.doc_status = 0;
+    val loads: i64 = e.c.loads;
+    val r:     i64 = cdp.call(?e.c, "Page.navigate", buf.cstr(?p), timeout);
+    if (r == json.NONE) { ret fail_cdp(e); }
+    val problem: i64 = json.get(?e.c.doc, r, "errorText");
+    if (problem != json.NONE && json.raw_len(?e.c.doc, problem) > 2) {
+        buf.clear(?e.err);
+        buf.text(?e.err, "the page did not load: ");
+        json.text(?e.c.doc, problem, ?e.err);
+        ret 0;
+    }
+    # a navigation inside the same document (a #fragment) has no loader and fires no load
+    val new_document: bool = json.get(?e.c.doc, r, "loaderId") != json.NONE;
+    if (new_document && !json.text_is(d, json.get(d, step, "waitUntil"), "commit")) {
+        if (!wait_load(e, loads, timeout)) { ret fail(e, "the page did not finish loading in time", ""); }
+    }
+    buf.text(?e.extra, ",\"status\":");
+    if (e.c.doc_status > 0) { buf.int(?e.extra, e.c.doc_status); }
+    or                      { buf.text(?e.extra, "null"); }
+    ret 1;
+}
+
+fun act_back(e: *Eng, d: *json.Doc, step: i64) bool {
+    val r: i64 = cdp.call(?e.c, "Page.getNavigationHistory", "{}", 5000);
+    if (r == json.NONE) { ret fail_cdp(e); }
+    val h:     *json.Doc = ?e.c.doc;
+    val index: i64       = json.int(h, json.get(h, r, "currentIndex"));
+    if (index <= 0) { ret fail(e, "there is no earlier page to go back to", ""); }
+    val entry: i64 = json.item(h, json.get(h, r, "entries"), index - 1);
+    var p:     Buf = buf.make(e.t);
+    buf.text(?p, "{\"entryId\":");
+    buf.int(?p, json.int(h, json.get(h, entry, "id")));
+    buf.byte(?p, '}');
+    val loads: i64 = e.c.loads;
+    if (cdp.call(?e.c, "Page.navigateToHistoryEntry", buf.cstr(?p), 10000) == json.NONE) { ret fail_cdp(e); }
+    # a page restored from the back cache fires no load event, so its absence is not a failure
+    wait_load(e, loads, 3000);
+    ret 1;
+}
+
+fun act_scroll(e: *Eng, d: *json.Doc, step: i64, v: i64) bool {
+    var dx: i64 = 0;
+    var dy: i64 = 0;
+    val k:  u8  = json.kind(d, v);
+    if (k == json.K_NUM) { dy = json.int(d, v); }
+    or (k == json.K_ARR) {
+        dx = json.int(d, json.item(d, v, 0));
+        dy = json.int(d, json.item(d, v, 1));
+    }
+    or (k == json.K_OBJ) {
+        dx = json.int(d, json.get(d, v, "dx"));
+        dy = json.int(d, json.get(d, v, "dy"));
+        val at: i64 = json.get(d, v, "at");
+        if (at != json.NONE) {
+            var pt: Pt;
+            if (!locate(e, d, at, 1, step_timeout(d, step, 10000), ?pt)) { ret 0; }
+            buf.clear(?e.extra);
+            if (!move_to(e, pt.x, pt.y)) { ret 0; }
+        }
+    }
+    or { ret fail(e, "scroll needs dy, [dx, dy] or {\"dx\", \"dy\", \"at\"}", ""); }
+    var more: Buf = buf.make(e.t);
+    buf.text(?more, ",\"deltaX\":");
+    buf.int(?more, dx);
+    buf.text(?more, ",\"deltaY\":");
+    buf.int(?more, dy);
+    if (!mouse(e, "mouseWheel", e.s.mx, e.s.my, "none", e.s.buttons, 0, buf.cstr(?more))) { ret 0; }
+    cdp.pump(?e.c, 150);
+    ret 1;
+}
+
+# poll a helper call that answers true or false until it gives want
+fun wait_for(e: *Eng, call: str, want: bool, timeout_ms: i64, what: str) bool {
+    val deadline: i64 = ws.now_ms() + timeout_ms;
+    for {
+        if (!helper(e, call, 10000))       { ret 0; }
+        if (json.truthy(?e.jd, 0) == want) { ret 1; }
+        if (ws.now_ms() > deadline)        { ret fail(e, "timed out waiting for ", what); }
+        cdp.pump(?e.c, 80);
+    }
+    ret 0;
+}
+
+fun act_wait(e: *Eng, d: *json.Doc, step: i64, v: i64) bool {
+    val timeout: i64 = step_timeout(d, step, 10000);
+    val k:       u8  = json.kind(d, v);
+    if (k == json.K_NUM) {
+        cdp.pump(?e.c, json.int(d, v));
+        ret 1;
+    }
+    var call: Buf = buf.make(e.t);
+    if (k == json.K_OBJ && json.get(d, v, "hidden") != json.NONE) {
+        buf.text(?call, "isVisible(");
+        json.raw(d, json.get(d, v, "hidden"), ?call);
+        buf.byte(?call, ')');
+        ret wait_for(e, buf.cstr(?call), 0, timeout, "the element to go away");
+    }
+    if (k != json.K_STR) { ret fail(e, "wait needs milliseconds, a selector, {\"hidden\": selector}, \"load\" or \"networkidle\"", ""); }
+    if (json.text_is(d, v, "load") || json.text_is(d, v, "domcontentloaded") || json.text_is(d, v, "networkidle")) {
+        val deadline: i64 = ws.now_ms() + timeout;
+        for {
+            if (!helper(e, "page()", 10000))                                                                               { ret 0; }
+            if (json.text_is(?e.jd, json.get(?e.jd, 0, "ready"), "complete"))                                              { brk; }
+            if (json.text_is(d, v, "domcontentloaded") && json.text_is(?e.jd, json.get(?e.jd, 0, "ready"), "interactive")) { brk; }
+            if (ws.now_ms() > deadline)                                                                                    { ret fail(e, "timed out waiting for the page to load", ""); }
+            cdp.pump(?e.c, 80);
+        }
+        if (json.text_is(d, v, "networkidle")) { cdp.pump(?e.c, 500); }
+        ret 1;
+    }
+    buf.text(?call, "isVisible(");
+    json.raw(d, v, ?call);
+    buf.byte(?call, ')');
+    ret wait_for(e, buf.cstr(?call), 1, timeout, "the element to appear");
+}
+
+fun act_expect(e: *Eng, d: *json.Doc, step: i64, v: i64) bool {
+    val deadline: i64 = ws.now_ms() + step_timeout(d, step, 5000);
+    var call:     Buf = buf.make(e.t);
+    buf.text(?call, "expect(");
+    json.raw(d, v, ?call);
+    buf.byte(?call, ')');
+    for {
+        if (!helper(e, buf.cstr(?call), 10000)) { ret 0; }
+        val fails: i64 = json.get(?e.jd, 0, "fails");
+        if (json.raw_len(?e.jd, fails) <= 2) {
+            buf.text(?e.extra, ",\"seen\":");
+            json.raw(?e.jd, json.get(?e.jd, 0, "seen"), ?e.extra);
+            ret 1;
+        }
+        if (ws.now_ms() > deadline) {
+            buf.clear(?e.err);
+            buf.text(?e.err, "expect failed: ");
+            json.text(?e.jd, fails, ?e.err);
+            buf.text(?e.err, " — saw ");
+            json.raw(?e.jd, json.get(?e.jd, 0, "seen"), ?e.err);
+            ret 0;
+        }
+        cdp.pump(?e.c, 100);
+    }
+    ret 0;
+}
+
+fun act_viewport(e: *Eng, d: *json.Doc, v: i64) bool {
+    var w: i64 = 0;
+    var h: i64 = 0;
+    if (json.kind(d, v) == json.K_ARR) {
+        w = json.int(d, json.item(d, v, 0));
+        h = json.int(d, json.item(d, v, 1));
+    }
+    or {
+        w = json.int(d, json.get(d, v, "width"));
+        h = json.int(d, json.get(d, v, "height"));
+    }
+    if (w < 100 || h < 100) { ret fail(e, "viewport needs [width, height]", ""); }
+    ret size_viewport(e, w, h);
+}
+
+# resize the browser window until the page's viewport is w by h
+pub fun size_viewport(e: *Eng, w: i64, h: i64) bool {
+    var tries: i64 = 0;
+    for (tries < 4) {
+        if (!helper(e, "page()", 10000)) { ret 0; }
+        val iw: i64 = json.int(?e.jd, json.get(?e.jd, 0, "width"));
+        val ih: i64 = json.int(?e.jd, json.get(?e.jd, 0, "height"));
+        if (iw == w && ih == h) {
+            e.s.width  = w;
+            e.s.height = h;
+            ret 1;
+        }
+        val win: i64 = cdp.call(?e.c, "Browser.getWindowForTarget", "{}", 5000);
+        if (win == json.NONE) { ret fail_cdp(e); }
+        val c:  *json.Doc = ?e.c.doc;
+        val id: i64       = json.int(c, json.get(c, win, "windowId"));
+        val bw: i64       = json.int(c, json.get2(c, win, "bounds", "width"));
+        val bh: i64       = json.int(c, json.get2(c, win, "bounds", "height"));
+        var p:  Buf       = buf.make(e.t);
+        buf.text(?p, "{\"windowId\":");
+        buf.int(?p, id);
+        buf.text(?p, ",\"bounds\":{\"width\":");
+        buf.int(?p, bw + (w - iw));
+        buf.text(?p, ",\"height\":");
+        buf.int(?p, bh + (h - ih));
+        buf.text(?p, "}}");
+        if (cdp.call(?e.c, "Browser.setWindowBounds", buf.cstr(?p), 5000) == json.NONE) { ret fail_cdp(e); }
+        cdp.pump(?e.c, 250);
+        tries = tries + 1;
+    }
+    ret fail(e, "the window would not take that viewport size", "");
+}
+
+# capture the page as a PNG at path
+fun shoot(e: *Eng, path: str, full: bool) bool {
+    var p: Buf = buf.make(e.t);
+    buf.text(?p, "{\"format\":\"png\"");
+    if (full) {
+        val m: i64 = cdp.call(?e.c, "Page.getLayoutMetrics", "{}", 5000);
+        if (m == json.NONE) { ret fail_cdp(e); }
+        val c: *json.Doc = ?e.c.doc;
+        buf.text(?p, ",\"captureBeyondViewport\":true,\"clip\":{\"x\":0,\"y\":0,\"scale\":1,\"width\":");
+        buf.int(?p, json.int(c, json.get2(c, m, "cssContentSize", "width")));
+        buf.text(?p, ",\"height\":");
+        buf.int(?p, json.int(c, json.get2(c, m, "cssContentSize", "height")));
+        buf.byte(?p, '}');
+    }
+    buf.byte(?p, '}');
+    val r: i64 = cdp.call(?e.c, "Page.captureScreenshot", buf.cstr(?p), 30000);
+    if (r == json.NONE) { ret fail_cdp(e); }
+    val data: i64 = json.get(?e.c.doc, r, "data");
+    if (json.kind(?e.c.doc, data) != json.K_STR) { ret fail(e, "the browser returned no image", ""); }
+    var png: Buf = buf.make(e.t);
+    b64.decode(json.raw_ptr(?e.c.doc, data), json.raw_len(?e.c.doc, data), ?png);
+    val wrote: err[fs.FsError] = fs.write_bytes(path, png.data, png.len, 0o644);
+    A.deallocate[u8](e.t, png.data, png.cap);
+    if (sel wrote.err) { ret fail(e, "cannot write ", path); }
+    ret 1;
+}
+
+fun act(e: *Eng, d: *json.Doc, step: i64, name: str, v: i64) bool {
+    if (str_equals(name, "goto")) { ret act_goto(e, d, step, v); }
+    if (str_equals(name, "reload")) {
+        val loads: i64 = e.c.loads;
+        if (cdp.call(?e.c, "Page.reload", "{}", 10000) == json.NONE) { ret fail_cdp(e); }
+        if (!wait_load(e, loads, step_timeout(d, step, 30000)))      { ret fail(e, "the page did not finish reloading in time", ""); }
+        ret 1;
+    }
+    if (str_equals(name, "back"))       { ret act_back(e, d, step); }
+    if (str_equals(name, "hover"))      { ret act_pointer(e, d, step, v, 0); }
+    if (str_equals(name, "click"))      { ret act_pointer(e, d, step, v, 1); }
+    if (str_equals(name, "dblclick"))   { ret act_pointer(e, d, step, v, 2); }
+    if (str_equals(name, "rightclick")) { ret act_pointer(e, d, step, v, 3); }
+    if (str_equals(name, "move")) {
+        var pt: Pt;
+        if (!locate(e, d, v, 1, step_timeout(d, step, 10000), ?pt)) { ret 0; }
+        note_at(e, pt.x, pt.y);
+        ret move_to(e, pt.x, pt.y);
+    }
+    if (str_equals(name, "moveby")) {
+        if (json.kind(d, v) != json.K_ARR || json.count(d, v) != 2) { ret fail(e, "moveby needs [dx, dy]", ""); }
+        # one event carrying the whole delta: what a page under pointer lock reads as movementX/Y
+        val x: i64 = e.s.mx + json.int(d, json.item(d, v, 0));
+        val y: i64 = e.s.my + json.int(d, json.item(d, v, 1));
+        note_at(e, x, y);
+        if (!mouse(e, "mouseMoved", x, y, held_button(e.s), e.s.buttons, 0, "")) { ret 0; }
+        e.s.mx = x;
+        e.s.my = y;
+        ret 1;
+    }
+    if (str_equals(name, "mousedown") || str_equals(name, "mouseup")) {
+        var button: Buf = buf.make(e.t);
+        if (json.kind(d, v) == json.K_STR) { json.text(d, v, ?button); }
+        or                                 { buf.text(?button, "left"); }
+        note_at(e, e.s.mx, e.s.my);
+        if (str_equals(name, "mousedown")) { ret press_button(e, buf.cstr(?button), 1); }
+        ret release_button(e, buf.cstr(?button), 1);
+    }
+    if (str_equals(name, "drag")) { ret act_drag(e, d, step, v); }
+    if (str_equals(name, "type")) {
+        var text: Buf = buf.make(e.t);
+        json.text(d, v, ?text);
+        var delay: i64 = 20;
+        if (json.get(d, step, "delay") != json.NONE) { delay = json.int(d, json.get(d, step, "delay")); }
+        ret type_text(e, text.data, text.len, delay);
+    }
+    if (str_equals(name, "press")) {
+        var chord: Buf = buf.make(e.t);
+        if (json.kind(d, v) == json.K_STR) {
+            json.text(d, v, ?chord);
+            ret press_chord(e, buf.cstr(?chord));
+        }
+        var k: i64 = json.first(d, v);
+        if (k == json.NONE) { ret fail(e, "press needs a key or a list of keys", ""); }
+        for (k != json.NONE) {
+            buf.clear(?chord);
+            json.text(d, k, ?chord);
+            if (!press_chord(e, buf.cstr(?chord))) { ret 0; }
+            cdp.pump(?e.c, 30);
+            k = json.next(d, k);
+        }
+        ret 1;
+    }
+    if (str_equals(name, "keydown")) { ret keys_each(e, d, v, 1); }
+    if (str_equals(name, "keyup"))   { ret keys_each(e, d, v, 0); }
+    if (str_equals(name, "hold")) {
+        var which: i64 = json.get(d, v, "key");
+        if (which == json.NONE)         { which = json.get(d, v, "keys"); }
+        if (which == json.NONE)         { ret fail(e, "hold needs {\"key\": name or list, \"ms\": duration}", ""); }
+        if (!keys_each(e, d, which, 1)) { ret 0; }
+        cdp.pump(?e.c, json.int(d, json.get(d, v, "ms")));
+        ret keys_each(e, d, which, 0);
+    }
+    if (str_equals(name, "scroll")) { ret act_scroll(e, d, step, v); }
+    if (str_equals(name, "wait"))   { ret act_wait(e, d, step, v); }
+    if (str_equals(name, "shot"))   { ret 1; }
+    if (str_equals(name, "expect")) { ret act_expect(e, d, step, v); }
+    if (str_equals(name, "eval")) {
+        if (json.kind(d, v) != json.K_STR) { ret fail(e, "eval needs a JavaScript expression", ""); }
+        var src: Buf = buf.make(e.t);
+        json.text(d, v, ?src);
+        val r: i64 = evaluate(e, src.data, src.len, step_timeout(d, step, 10000));
+        if (r == json.NONE) { ret 0; }
+        buf.text(?e.extra, ",\"value\":");
+        json.raw(?e.c.doc, json.get(?e.c.doc, r, "value"), ?e.extra);
+        ret 1;
+    }
+    if (str_equals(name, "snapshot")) {
+        var call: Buf = buf.make(e.t);
+        buf.text(?call, "snapshot(");
+        if (json.kind(d, v) == json.K_STR) { json.raw(d, v, ?call); }
+        or                                 { buf.text(?call, "\"body\""); }
+        buf.byte(?call, ')');
+        if (!helper(e, buf.cstr(?call), 10000)) { ret 0; }
+        buf.text(?e.extra, ",\"aria\":");
+        json.raw(?e.jd, 0, ?e.extra);
+        ret 1;
+    }
+    if (str_equals(name, "viewport")) { ret act_viewport(e, d, v); }
+    ret fail(e, "unknown action ", name);
+}
+
+# whether a step of this kind is pictured afterwards when every step is
+fun pictured(name: str) bool {
+    if (str_equals(name, "wait") || str_equals(name, "eval") || str_equals(name, "snapshot") || str_equals(name, "expect"))     { ret 0; }
+    if (str_equals(name, "keydown") || str_equals(name, "keyup") || str_equals(name, "hold"))                                   { ret 0; }
+    if (str_equals(name, "mousedown") || str_equals(name, "mouseup") || str_equals(name, "move") || str_equals(name, "moveby")) { ret 0; }
+    ret 1;
+}
+
+fun three(out: *Buf, v: i64) {
+    if (v < 100) { buf.byte(out, '0'); }
+    if (v < 10)  { buf.byte(out, '0'); }
+    buf.int(out, v);
+}
+
+# run one step and append its record to out
+# ---
+# ret: whether the step passed
+pub fun step(e: *Eng, d: *json.Doc, st: i64, out: *Buf) bool {
+    val t0: i64 = ws.now_ms();
+    e.s.n = e.s.n + 1;
+    buf.clear(?e.err);
+    buf.clear(?e.extra);
+
+    var name: str = "?";
+    var v:    i64 = json.NONE;
+    var m:    i64 = json.first(d, st);
+    if (json.kind(d, st) != json.K_OBJ) { m = json.NONE; }
+    for (m != json.NONE && v == json.NONE) {
+        var i: usize = 0;
+        for (i < N_ACTIONS) {
+            if (json.key_is(d, m, ACTIONS[i])) {
+                name = ACTIONS[i];
+                v    = m;
+            }
+            i = i + 1;
+        }
+        if (json.key_is(d, m, "viewport")) {
+            name = "viewport";
+            v    = m;
+        }
+        m = json.next(d, m);
+    }
+
+    var passed: bool = 0;
+    if (v == json.NONE) {
+        fail(e, "the step names no action; use one of ", ACTION_LIST);
+    }
+    or { passed = act(e, d, st, name, v); }
+
+    var expected: bool = 0;
+    if (json.truthy(d, json.get(d, st, "expectFail"))) {
+        # the step is meant to fail, e.g. to prove a covered button cannot be clicked
+        if (passed) {
+            passed = 0;
+            fail(e, "the step was expected to fail but succeeded", "");
+        }
+        or {
+            passed   = 1;
+            expected = 1;
+        }
+    }
+    if (!passed) { e.s.fails = e.s.fails + 1; }
+
+    var shot:         Buf  = buf.make(e.t);
+    val is_shot:      bool = str_equals(name, "shot");
+    val want:         bool = is_shot || (e.s.shots != session.SHOTS_NONE && (!passed || (e.s.shots == session.SHOTS_ALL && pictured(name))));
+    var shot_problem: Buf  = buf.make(e.t);
+    if (want && e.c.sock.live) {
+        if (!is_shot) {
+            var settle: i64 = 150;
+            if (json.get(d, st, "settle") != json.NONE) { settle = json.int(d, json.get(d, st, "settle")); }
+            cdp.pump(?e.c, settle);
+        }
+        buf.text(?shot, buf.cstr(?e.s.run_dir));
+        buf.byte(?shot, '/');
+        three(?shot, e.s.n);
+        buf.byte(?shot, '-');
+        if (is_shot && json.kind(d, v) == json.K_STR && json.raw_len(d, v) > 2) {
+            var label: Buf = buf.make(e.t);
+            json.text(d, v, ?label);
+            var i: usize = 0;
+            for (i < label.len) {
+                val c:     u8   = label.data[i];
+                val plain: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+                if (plain) { buf.byte(?shot, c); }
+                or         { buf.byte(?shot, '_'); }
+                i = i + 1;
+            }
+        }
+        or           { buf.text(?shot, name); }
+        if (!passed) { buf.text(?shot, "-FAIL"); }
+        buf.text(?shot, ".png");
+        # keep the step's own failure, not the camera's
+        var kept: Buf = buf.make(e.t);
+        buf.text(?kept, buf.cstr(?e.err));
+        if (!shoot(e, buf.cstr(?shot), json.truthy(d, json.get(d, st, "fullPage")))) {
+            buf.text(?shot_problem, buf.cstr(?e.err));
+            buf.clear(?shot);
+            if (is_shot && passed && !expected) {
+                passed    = 0;
+                e.s.fails = e.s.fails + 1;
+                buf.clear(?kept);
+                buf.text(?kept, buf.cstr(?shot_problem));
+            }
+        }
+        buf.clear(?e.err);
+        buf.text(?e.err, buf.cstr(?kept));
+    }
+
+    val rec_start: usize = out.len;
+    buf.text(out, "{\"i\":");
+    buf.int(out, e.s.n);
+    buf.text(out, ",\"action\":");
+    buf.jtext(out, name);
+    val label: i64 = json.get(d, st, "label");
+    if (label != json.NONE) {
+        buf.text(out, ",\"label\":");
+        json.raw(d, label, out);
+    }
+    if (v != json.NONE) {
+        buf.text(out, ",\"input\":");
+        json.raw(d, v, out);
+    }
+    if (passed && !expected) { buf.bytes(out, e.extra.data, e.extra.len); }
+    buf.text(out, ",\"ok\":");
+    if (passed) { buf.text(out, "true"); }
+    or          { buf.text(out, "false"); }
+    if (expected) {
+        buf.text(out, ",\"expectedFailure\":");
+        buf.jtext(out, buf.cstr(?e.err));
+    }
+    or (!passed) {
+        buf.text(out, ",\"error\":");
+        buf.jtext(out, buf.cstr(?e.err));
+    }
+    if (shot.len > 0) {
+        buf.text(out, ",\"shot\":");
+        buf.jtext(out, buf.cstr(?shot));
+    }
+    if (shot_problem.len > 0) {
+        buf.text(out, ",\"shotError\":");
+        buf.jtext(out, buf.cstr(?shot_problem));
+    }
+    buf.text(out, ",\"ms\":");
+    buf.int(out, ws.now_ms() - t0);
+    var kept: Buf = buf.make(e.t);
+    buf.text(?kept, buf.cstr(?e.err));
+    if (e.c.sock.live && helper(e, "page()", 5000)) {
+        buf.text(out, ",\"url\":");
+        json.raw(?e.jd, json.get(?e.jd, 0, "url"), out);
+    }
+    buf.clear(?e.err);
+    buf.text(?e.err, buf.cstr(?kept));
+    var events: Buf = buf.make(e.t);
+    if (cdp.drain(?e.c, ?events)) {
+        buf.text(out, ",\"events\":{");
+        buf.bytes(out, events.data, events.len);
+        buf.byte(out, '}');
+    }
+    buf.byte(out, '}');
+
+    # the same record, one line, appended to the run's log for the final report
+    var log: Buf = buf.make(e.t);
+    buf.text(?log, buf.cstr(?e.s.run_dir));
+    buf.text(?log, "/steps.ndjson");
+    val opened: res[fs.File, io_error.Error] = fs.open_append(buf.cstr(?log), 0o644);
+    if (sel opened.ok) {
+        var f: fs.File = opened.ok;
+        fs.write(f, ?out.data[rec_start], out.len - rec_start);
+        fs.write(f, "\n", 1);
+        fs.close(?f);
+    }
+
+    if (e.narrate) {
+        var line: Buf = buf.make(e.t);
+        if (passed)      { buf.text(?line, "ok   "); }
+        or               { buf.text(?line, "FAIL "); }
+        if (e.s.n < 100) { buf.byte(?line, ' '); }
+        if (e.s.n < 10)  { buf.byte(?line, ' '); }
+        buf.int(?line, e.s.n);
+        buf.byte(?line, ' ');
+        buf.text(?line, name);
+        if (v != json.NONE) {
+            buf.byte(?line, ' ');
+            var shown: usize = json.raw_len(d, v);
+            if (shown > 90) { shown = 90; }
+            buf.bytes(?line, json.raw_ptr(d, v), shown);
+            if (shown < json.raw_len(d, v)) { buf.text(?line, "…"); }
+        }
+        if (label != json.NONE) {
+            buf.text(?line, "  [");
+            json.text(d, label, ?line);
+            buf.byte(?line, ']');
+        }
+        if (!passed) {
+            buf.text(?line, "\n         ");
+            buf.text(?line, buf.cstr(?e.err));
+        }
+        print.eprintln(buf.cstr(?line));
+    }
+    ret passed;
+}
+
+# run an array of steps and append the batch result to out
+# ---
+# steps:      an array node, or one step object
+# keep_going: carry on past a failed step instead of skipping the rest
+# ret:        whether every step that ran passed
+pub fun run(e: *Eng, d: *json.Doc, steps: i64, keep_going: bool, out: *Buf) bool {
+    var recs:  Buf  = buf.make(e.t);
+    var ran:   i64  = 0;
+    var total: i64  = 1;
+    var all:   bool = 1;
+    if (json.kind(d, steps) == json.K_ARR) {
+        total = json.count(d, steps);
+        var st: i64 = json.first(d, steps);
+        for (st != json.NONE) {
+            if (ran > 0) { buf.byte(?recs, ','); }
+            val passed: bool = step(e, d, st, ?recs);
+            ran = ran + 1;
+            if (!passed) {
+                all = 0;
+                if (!keep_going) { brk; }
+            }
+            st = json.next(d, st);
+        }
+    }
+    or {
+        all = step(e, d, steps, ?recs);
+        ran = 1;
+    }
+    buf.text(out, "{\"ok\":");
+    if (all) { buf.text(out, "true"); }
+    or       { buf.text(out, "false"); }
+    buf.text(out, ",\"session\":");
+    buf.jtext(out, buf.cstr(?e.s.name));
+    buf.text(out, ",\"ran\":");
+    buf.int(out, ran);
+    if (total > ran) {
+        buf.text(out, ",\"skipped\":");
+        buf.int(out, total - ran);
+    }
+    if (e.c.sock.live && helper(e, "page()", 5000)) {
+        buf.text(out, ",\"url\":");
+        json.raw(?e.jd, json.get(?e.jd, 0, "url"), out);
+        buf.text(out, ",\"title\":");
+        json.raw(?e.jd, json.get(?e.jd, 0, "title"), out);
+        buf.text(out, ",\"viewport\":[");
+        json.raw(?e.jd, json.get(?e.jd, 0, "width"), out);
+        buf.byte(out, ',');
+        json.raw(?e.jd, json.get(?e.jd, 0, "height"), out);
+        buf.byte(out, ']');
+    }
+    buf.text(out, ",\"runDir\":");
+    buf.jtext(out, buf.cstr(?e.s.run_dir));
+    buf.text(out, ",\"steps\":[");
+    buf.bytes(out, recs.data, recs.len);
+    buf.text(out, "]}");
+    ret all;
+}

@@ -1,0 +1,77 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>farmhand input selftest</title>
+<style>
+  body { font: 14px/1.4 -apple-system, sans-serif; margin: 20px; }
+  .row { display: flex; gap: 16px; align-items: center; margin: 12px 0; flex-wrap: wrap; }
+  button, input { font: inherit; padding: 6px 10px; }
+  .box { border: 1px solid #888; padding: 10px 14px; border-radius: 6px; user-select: none; }
+  #hover:hover { background: #cfe; }
+  #track { position: relative; width: 300px; height: 24px; background: #ddd; border-radius: 12px; }
+  #knob { position: absolute; left: 0; top: 0; width: 24px; height: 24px; border-radius: 50%; background: #36c; cursor: grab; }
+  #card { background: #fe9; cursor: grab; }
+  #bin { width: 160px; height: 60px; border: 2px dashed #888; display: grid; place-items: center; }
+  #scroller { width: 300px; height: 80px; overflow: auto; border: 1px solid #888; }
+  #scroller div { height: 600px; background: linear-gradient(#fff, #9cf); }
+  #pad { width: 200px; height: 80px; background: #eee; border: 1px solid #888; position: relative; }
+  #zone { position: relative; padding: 16px; }
+  #veil { position: absolute; inset: 0; background: rgba(0,0,0,.55); color: #fff; display: grid; place-items: center; }
+  output { font-family: ui-monospace, monospace; color: #063; }
+</style>
+
+<h3>farmhand input selftest</h3>
+
+<div class="row"><button id="btn">Click me</button><output id="btn-out">clicks: 0</output></div>
+<div class="row"><div id="hover" class="box">Hover me</div><output id="hover-out">not hovered</output></div>
+<div class="row"><div id="dbl" class="box">Double-click me</div><output id="dbl-out">-</output>
+  <div id="ctx" class="box">Right-click me</div><output id="ctx-out">-</output></div>
+<div class="row"><input id="name" placeholder="type here"><input id="next" placeholder="tab lands here"><output id="key-out">keys: 0</output></div>
+<div class="row"><div id="track"><div id="knob"></div></div><output id="slider-out">0</output></div>
+<div class="row"><div id="card" class="box" draggable="true">Drag me</div><div id="bin">drop here</div><output id="dnd-out">-</output></div>
+<div class="row"><div id="scroller"><div></div></div><output id="scroll-out">0</output></div>
+<div class="row"><div id="pad"></div><output id="pad-out">-</output></div>
+<div class="row" id="zone">
+  <button id="covered">Covered button</button><output id="covered-out">covered clicks: 0</output>
+  <div id="veil"><button id="dismiss">Dismiss overlay</button></div>
+</div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  window.untrusted = 0;
+  window.trusted = {};
+  // Every input event on the page is checked: a synthetic (script-dispatched) event has isTrusted === false.
+  for (const t of ['mousemove', 'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu', 'keydown', 'keyup', 'input', 'wheel', 'dragstart', 'drop']) {
+    addEventListener(t, (e) => { if (e.isTrusted) window.trusted[t] = (window.trusted[t] || 0) + 1; else window.untrusted++; }, true);
+  }
+
+  let clicks = 0;
+  $('btn').addEventListener('click', (e) => { $('btn-out').textContent = `clicks: ${++clicks}${e.shiftKey ? ' shift' : ''}`; });
+  $('hover').addEventListener('mouseenter', () => { $('hover-out').textContent = 'hovered'; });
+  $('dbl').addEventListener('dblclick', () => { $('dbl-out').textContent = 'double-clicked'; });
+  $('ctx').addEventListener('contextmenu', (e) => { e.preventDefault(); $('ctx-out').textContent = 'context menu'; });
+
+  let keys = 0;
+  $('name').addEventListener('keydown', () => { $('key-out').textContent = `keys: ${++keys}`; });
+
+  let dragging = false;
+  $('knob').addEventListener('mousedown', (e) => { dragging = true; e.preventDefault(); });
+  addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    const r = $('track').getBoundingClientRect();
+    const x = Math.max(0, Math.min(r.width - 24, e.clientX - r.left - 12));
+    $('knob').style.left = x + 'px';
+    $('slider-out').textContent = Math.round((x / (r.width - 24)) * 100);
+  });
+  addEventListener('mouseup', () => { dragging = false; });
+
+  $('card').addEventListener('dragstart', (e) => { e.dataTransfer.setData('text/plain', 'card'); });
+  $('bin').addEventListener('dragover', (e) => e.preventDefault());
+  $('bin').addEventListener('drop', (e) => { e.preventDefault(); $('dnd-out').textContent = 'dropped ' + e.dataTransfer.getData('text/plain'); });
+
+  $('scroller').addEventListener('scroll', () => { $('scroll-out').textContent = Math.round($('scroller').scrollTop); });
+  $('pad').addEventListener('click', (e) => { const r = $('pad').getBoundingClientRect(); $('pad-out').textContent = `${Math.round(e.clientX - r.left)},${Math.round(e.clientY - r.top)}`; });
+
+  let covered = 0;
+  $('covered').addEventListener('click', () => { $('covered-out').textContent = `covered clicks: ${++covered}`; });
+  $('dismiss').addEventListener('click', () => { $('veil').remove(); });
+</script>

@@ -1,0 +1,54 @@
+{
+  "steps": [
+    { "expect": { "title": "farmhand input selftest" }, "label": "page loaded" },
+
+    { "click": "#btn", "label": "left click" },
+    { "expect": { "selector": "#btn-out", "exactText": "clicks: 1" } },
+    { "click": "#btn", "modifiers": ["Shift"], "label": "shift+click" },
+    { "expect": { "selector": "#btn-out", "exactText": "clicks: 2 shift" } },
+
+    { "hover": "#hover", "label": "hover" },
+    { "expect": { "selector": "#hover-out", "exactText": "hovered" } },
+    { "expect": { "selector": "#hover", "hovered": true }, "label": "css :hover is active" },
+
+    { "dblclick": "#dbl", "label": "double click" },
+    { "expect": { "selector": "#dbl-out", "exactText": "double-clicked" } },
+    { "rightclick": "#ctx", "label": "right click" },
+    { "expect": { "selector": "#ctx-out", "exactText": "context menu" } },
+
+    { "click": "#name", "label": "focus input by clicking it" },
+    { "expect": { "selector": "#name", "focused": true } },
+    { "type": "Hello farm", "label": "type" },
+    { "expect": { "selector": "#name", "value": "Hello farm" } },
+    { "press": ["ControlOrMeta+A", "Backspace"], "label": "select all + delete" },
+    { "expect": { "selector": "#name", "value": "" } },
+    { "type": "second pass" },
+    { "press": "Tab", "label": "tab to next field" },
+    { "expect": { "selector": "#next", "focused": true } },
+    { "type": "tabbed" },
+    { "expect": { "selector": "#next", "value": "tabbed" } },
+
+    { "drag": { "from": "#knob", "to": { "selector": "#track", "at": [162, 12] } }, "label": "pointer drag (slider)" },
+    { "expect": { "selector": "#slider-out", "exactText": "54" } },
+
+    { "drag": { "from": "#card", "to": "#bin" }, "label": "html5 drag and drop" },
+    { "expect": { "selector": "#dnd-out", "exactText": "dropped card" } },
+
+    { "scroll": { "dy": 200, "at": "#scroller" }, "label": "mouse wheel" },
+    { "expect": { "js": "document.getElementById('scroller').scrollTop > 0" } },
+
+    { "click": { "selector": "#pad", "at": [30, 20] }, "label": "click at exact offset" },
+    { "expect": { "selector": "#pad-out", "exactText": "30,20" } },
+
+    { "click": "#covered", "timeout": 1500, "expectFail": true, "label": "covered button must NOT be clickable" },
+    { "expect": { "selector": "#covered-out", "exactText": "covered clicks: 0" } },
+    { "click": "#dismiss", "label": "dismiss overlay" },
+    { "expect": { "selector": "#veil", "hidden": true } },
+    { "click": "#covered", "label": "now clickable" },
+    { "expect": { "selector": "#covered-out", "exactText": "covered clicks: 1" } },
+
+    { "expect": { "js": "window.untrusted === 0" }, "label": "no synthetic events: all isTrusted" },
+    { "eval": "window.trusted", "label": "trusted event counts" },
+    { "shot": "final" }
+  ]
+}

@@ -1,0 +1,384 @@
+# a Chrome DevTools Protocol session with one page: commands out, replies matched by id,
+# and the events that arrive in between sorted into what a tester wants to hear about
+
+use farmhand.buf;
+use farmhand.buf.Buf;
+use farmhand.json;
+use farmhand.ws;
+use A: std.allocator;
+use std.print;
+use std.process.env;
+use std.types.bool.bool;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_find;
+
+val EVENT_CAP: i64 = 50;
+
+pub rec Cdp {
+    # a holds what lives as long as the connection; t is scratch
+    a:       *A.Allocator;
+    t:       *A.Allocator;
+    sock:    ws.Conn;
+    next_id: i64;
+    # the last message read and its parse; a call's result node points into these
+    msg: Buf;
+    doc: json.Doc;
+    # why the last call failed
+    fail: Buf;
+    # events since the last drain, each list a comma-separated run of JSON strings
+    console:   Buf;
+    n_console: i64;
+    errors:    Buf;
+    n_errors:  i64;
+    failed:    Buf;
+    n_failed:  i64;
+    http:      Buf;
+    n_http:    i64;
+    pages:     Buf;
+    n_pages:   i64;
+    # the data of a drag the browser handed over instead of running itself, raw JSON
+    drag: Buf;
+    # load events seen, and the status of the last document response
+    loads:      i64;
+    doc_status: i64;
+    # console and exception events at or before seen_us were reported by an earlier
+    # connection: the browser replays its backlog to each new one
+    seen_us: i64;
+    last_us: i64;
+    # "requestId\turl\n" for recent requests, to name the ones that fail
+    reqs: Buf;
+    tmp:  Buf;
+    # print the traffic on stderr (FARMHAND_TRACE=1)
+    trace: bool;
+}
+
+fun show(dir: str, p: *u8, n: usize) {
+    var line: [400]u8;
+    var k:    usize = n;
+    if (k > 380) { k = 380; }
+    var i: usize = 0;
+    for (i < k) {
+        line[i] = p[i];
+        i       = i + 1;
+    }
+    line[k] = 0;
+    print.eprintf("{} {} {}\n", ws.now_ms() % 100000, dir, ?line[0]);
+}
+
+fun note(list: *Buf, count: *i64, p: *u8, n: usize) {
+    if (@count >= EVENT_CAP) { ret; }
+    var len: usize = n;
+    if (len > 500) {
+        len = 500;
+        # do not cut a UTF-8 sequence in half
+        for (len > 0 && (p[len] & 0xc0) == 0x80) { len = len - 1; }
+    }
+    if (list.len > 0) { buf.byte(list, ','); }
+    buf.jstr(list, p, len);
+    @count = @count + 1;
+}
+
+fun note_buf(list: *Buf, count: *i64, b: *Buf) {
+    note(list, count, b.data, b.len);
+}
+
+fun stamp_us(c: *Cdp, params: i64) i64 {
+    val t: f64 = json.num(?c.doc, json.get(?c.doc, params, "timestamp"));
+    ret (t * 1000.0)::i64;
+}
+
+fun url_of(c: *Cdp, request_id: *Buf, out: *Buf) {
+    var key: Buf = buf.make(c.t);
+    buf.byte(?key, '\n');
+    buf.bytes(?key, request_id.data, request_id.len);
+    buf.byte(?key, '\t');
+    val at: opt[str] = str_find(buf.cstr(?c.reqs), buf.cstr(?key));
+    if (sel at.none) { ret; }
+    val p: *u8   = at.some;
+    var i: usize = key.len;
+    for (p[i] != 0 && p[i] != '\n') {
+        buf.byte(out, p[i]);
+        i = i + 1;
+    }
+}
+
+# send a command whose reply nobody waits for
+pub fun post(c: *Cdp, method: str, params: str) bool {
+    c.next_id = c.next_id + 1;
+    var req: Buf = buf.make(c.t);
+    buf.text(?req, "{\"id\":");
+    buf.int(?req, c.next_id);
+    buf.text(?req, ",\"method\":\"");
+    buf.text(?req, method);
+    buf.text(?req, "\",\"params\":");
+    buf.text(?req, params);
+    buf.byte(?req, '}');
+    if (c.trace) { show(">>", req.data, req.len); }
+    val sent: bool = ws.send_text(?c.sock, buf.cstr(?req));
+    A.deallocate[u8](c.t, req.data, req.cap);
+    ret sent;
+}
+
+fun event(c: *Cdp) {
+    val d: *json.Doc = ?c.doc;
+    val m: i64       = json.get(d, 0, "method");
+    val p: i64       = json.get(d, 0, "params");
+    buf.clear(?c.tmp);
+    if (json.text_is(d, m, "Runtime.consoleAPICalled")) {
+        val us: i64 = stamp_us(c, p);
+        if (us <= c.seen_us) { ret; }
+        if (us > c.last_us)  { c.last_us = us; }
+        json.text(d, json.get(d, p, "type"), ?c.tmp);
+        buf.text(?c.tmp, ":");
+        var arg:   i64 = json.first(d, json.get(d, p, "args"));
+        var shown: i64 = 0;
+        for (arg != json.NONE && shown < 6) {
+            buf.byte(?c.tmp, ' ');
+            val v: i64 = json.get(d, arg, "value");
+            if (v != json.NONE)                               { json.text(d, v, ?c.tmp); }
+            or (json.get(d, arg, "description") != json.NONE) { json.text(d, json.get(d, arg, "description"), ?c.tmp); }
+            or                                                { json.text(d, json.get(d, arg, "type"), ?c.tmp); }
+            arg   = json.next(d, arg);
+            shown = shown + 1;
+        }
+        note_buf(?c.console, ?c.n_console, ?c.tmp);
+        ret;
+    }
+    if (json.text_is(d, m, "Runtime.exceptionThrown")) {
+        val us: i64 = stamp_us(c, p);
+        if (us <= c.seen_us) { ret; }
+        if (us > c.last_us)  { c.last_us = us; }
+        val det:  i64 = json.get(d, p, "exceptionDetails");
+        val desc: i64 = json.get2(d, det, "exception", "description");
+        if (desc != json.NONE) { json.text(d, desc, ?c.tmp); }
+        or                     { json.text(d, json.get(d, det, "text"), ?c.tmp); }
+        note_buf(?c.errors, ?c.n_errors, ?c.tmp);
+        ret;
+    }
+    if (json.text_is(d, m, "Network.requestWillBeSent")) {
+        if (c.reqs.len > 60000) { buf.clear(?c.reqs); }
+        if (c.reqs.len == 0)    { buf.byte(?c.reqs, '\n'); }
+        json.text(d, json.get(d, p, "requestId"), ?c.reqs);
+        buf.byte(?c.reqs, '\t');
+        json.text(d, json.get2(d, p, "request", "method"), ?c.reqs);
+        buf.byte(?c.reqs, ' ');
+        var url: Buf = buf.make(c.t);
+        json.text(d, json.get2(d, p, "request", "url"), ?url);
+        var n: usize = url.len;
+        if (n > 200) { n = 200; }
+        buf.bytes(?c.reqs, url.data, n);
+        buf.byte(?c.reqs, '\n');
+        ret;
+    }
+    if (json.text_is(d, m, "Network.loadingFailed")) {
+        var id: Buf = buf.make(c.t);
+        json.text(d, json.get(d, p, "requestId"), ?id);
+        url_of(c, ?id, ?c.tmp);
+        buf.text(?c.tmp, " — ");
+        json.text(d, json.get(d, p, "errorText"), ?c.tmp);
+        note_buf(?c.failed, ?c.n_failed, ?c.tmp);
+        ret;
+    }
+    if (json.text_is(d, m, "Network.responseReceived")) {
+        val status: i64 = json.int(d, json.get2(d, p, "response", "status"));
+        if (json.text_is(d, json.get(d, p, "type"), "Document")) { c.doc_status = status; }
+        if (status >= 400) {
+            buf.int(?c.tmp, status);
+            buf.byte(?c.tmp, ' ');
+            var url: Buf = buf.make(c.t);
+            json.text(d, json.get2(d, p, "response", "url"), ?url);
+            var n: usize = url.len;
+            if (n > 200) { n = 200; }
+            buf.bytes(?c.tmp, url.data, n);
+            note_buf(?c.http, ?c.n_http, ?c.tmp);
+        }
+        ret;
+    }
+    if (json.text_is(d, m, "Page.loadEventFired")) {
+        c.loads = c.loads + 1;
+        ret;
+    }
+    if (json.text_is(d, m, "Page.javascriptDialogOpening")) {
+        # a dialog blocks the page; a tester with no hands on the browser would hang on it
+        buf.text(?c.tmp, "dialog (");
+        json.text(d, json.get(d, p, "type"), ?c.tmp);
+        buf.text(?c.tmp, "): ");
+        json.text(d, json.get(d, p, "message"), ?c.tmp);
+        buf.text(?c.tmp, " — accepted");
+        note_buf(?c.pages, ?c.n_pages, ?c.tmp);
+        post(c, "Page.handleJavaScriptDialog", "{\"accept\":true}");
+        ret;
+    }
+    if (json.text_is(d, m, "Input.dragIntercepted")) {
+        buf.clear(?c.drag);
+        json.raw(d, json.get(d, p, "data"), ?c.drag);
+        ret;
+    }
+}
+
+# read one message if any arrives before deadline_ms and file it
+# ---
+# ret: the id it answers, 0 for an event, -1 on a timeout, -2 when the connection is gone
+fun step(c: *Cdp, deadline_ms: i64) i64 {
+    val got: i64 = ws.recv(?c.sock, ?c.msg, deadline_ms);
+    if (got == 0) { ret -1; }
+    if (got < 0)  { ret -2; }
+    if (c.trace)  { show("<<", c.msg.data, c.msg.len); }
+    json.free(?c.doc);
+    c.doc = json.read(c.a, c.msg.data, c.msg.len);
+    if (!json.ok(?c.doc)) { ret 0; }
+    val id: i64 = json.get(?c.doc, 0, "id");
+    if (id == json.NONE) {
+        event(c);
+        ret 0;
+    }
+    ret json.int(?c.doc, id);
+}
+
+# run a command and wait for its reply
+# ---
+# params: the params object as JSON text
+# ret:    the reply's result node in c.doc, valid until the next call; NONE on failure, with the reason in c.fail
+pub fun call(c: *Cdp, method: str, params: str, timeout_ms: i64) i64 {
+    buf.clear(?c.fail);
+    if (!post(c, method, params)) {
+        buf.text(?c.fail, "the browser connection is closed");
+        ret json.NONE;
+    }
+    val id:       i64 = c.next_id;
+    val deadline: i64 = ws.now_ms() + timeout_ms;
+    for {
+        val got: i64 = step(c, deadline);
+        if (got == -1) {
+            buf.text(?c.fail, method);
+            buf.text(?c.fail, " got no reply in time");
+            ret json.NONE;
+        }
+        if (got == -2) {
+            buf.text(?c.fail, "the browser connection closed during ");
+            buf.text(?c.fail, method);
+            ret json.NONE;
+        }
+        if (got != id) { cnt; }
+        val e: i64 = json.get(?c.doc, 0, "error");
+        if (e != json.NONE) {
+            buf.text(?c.fail, method);
+            buf.text(?c.fail, ": ");
+            json.text(?c.doc, json.get(?c.doc, e, "message"), ?c.fail);
+            ret json.NONE;
+        }
+        ret json.get(?c.doc, 0, "result");
+    }
+    ret json.NONE;
+}
+
+# let ms pass while still reading events, so dialogs are answered and nothing backs up
+pub fun pump(c: *Cdp, ms: i64) {
+    val deadline: i64 = ws.now_ms() + ms;
+    for {
+        val got: i64 = step(c, deadline);
+        if (got == -1 || got == -2) { ret; }
+    }
+}
+
+# connect to the page whose debugger path is path and switch on the event domains
+pub fun attach(c: *Cdp, a: *A.Allocator, t: *A.Allocator, port: u16, path: str, seen_us: i64) bool {
+    c.a          = a;
+    c.t          = t;
+    c.next_id    = 0;
+    c.msg        = buf.make(a);
+    c.doc        = json.Doc{src: nil, len: 0, nodes: nil, count: 0, cap: 0, a: a, pos: 0, bad: 1};
+    c.fail       = buf.make(a);
+    c.console    = buf.make(a);
+    c.errors     = buf.make(a);
+    c.failed     = buf.make(a);
+    c.http       = buf.make(a);
+    c.pages      = buf.make(a);
+    c.drag       = buf.make(a);
+    c.reqs       = buf.make(a);
+    c.tmp        = buf.make(a);
+    c.n_console  = 0;
+    c.n_errors   = 0;
+    c.n_failed   = 0;
+    c.n_http     = 0;
+    c.n_pages    = 0;
+    c.loads      = 0;
+    c.doc_status = 0;
+    c.seen_us    = seen_us;
+    c.last_us    = seen_us;
+    var flag:   [8]u8;
+    val traced: res[opt[usize], env.EnvError] = env.get("FARMHAND_TRACE", ?flag[0], 8);
+    c.trace = 0;
+    if (sel traced.ok) {
+        if (sel traced.ok.some) { c.trace = 1; }
+    }
+    if (!ws.open(?c.sock, a, port, path))                   { ret 0; }
+    if (call(c, "Page.enable", "{}", 5000) == json.NONE)    { ret 0; }
+    if (call(c, "Runtime.enable", "{}", 5000) == json.NONE) { ret 0; }
+    if (call(c, "Network.enable", "{}", 5000) == json.NONE) { ret 0; }
+    # a page the browser thinks nobody is looking at stops drawing frames, and then every
+    # pointer event waits seconds to be acknowledged; this keeps it behaving as the
+    # focused, visible page for as long as this connection lasts
+    call(c, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}", 5000);
+    call(c, "Page.bringToFront", "{}", 5000);
+    ret 1;
+}
+
+pub fun detach(c: *Cdp) {
+    ws.close(?c.sock);
+}
+
+# append the events gathered so far as the members of a JSON object, and forget them
+# ---
+# ret: whether anything was written
+pub fun drain(c: *Cdp, out: *Buf) bool {
+    var any: bool = 0;
+    if (c.n_console > 0) {
+        buf.text(out, "\"console\":[");
+        buf.bytes(out, c.console.data, c.console.len);
+        buf.byte(out, ']');
+        any = 1;
+    }
+    if (c.n_errors > 0) {
+        if (any) { buf.byte(out, ','); }
+        buf.text(out, "\"pageErrors\":[");
+        buf.bytes(out, c.errors.data, c.errors.len);
+        buf.byte(out, ']');
+        any = 1;
+    }
+    if (c.n_failed > 0) {
+        if (any) { buf.byte(out, ','); }
+        buf.text(out, "\"failedRequests\":[");
+        buf.bytes(out, c.failed.data, c.failed.len);
+        buf.byte(out, ']');
+        any = 1;
+    }
+    if (c.n_http > 0) {
+        if (any) { buf.byte(out, ','); }
+        buf.text(out, "\"httpErrors\":[");
+        buf.bytes(out, c.http.data, c.http.len);
+        buf.byte(out, ']');
+        any = 1;
+    }
+    if (c.n_pages > 0) {
+        if (any) { buf.byte(out, ','); }
+        buf.text(out, "\"pages\":[");
+        buf.bytes(out, c.pages.data, c.pages.len);
+        buf.byte(out, ']');
+        any = 1;
+    }
+    buf.clear(?c.console);
+    buf.clear(?c.errors);
+    buf.clear(?c.failed);
+    buf.clear(?c.http);
+    buf.clear(?c.pages);
+    c.n_console = 0;
+    c.n_errors  = 0;
+    c.n_failed  = 0;
+    c.n_http    = 0;
+    c.n_pages   = 0;
+    ret any;
+}

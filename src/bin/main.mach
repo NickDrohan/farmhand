@@ -1,0 +1,747 @@
+# farmhand: drive a real browser on this machine with real pointer and keyboard input
+
+use farmhand.buf;
+use farmhand.buf.Buf;
+use farmhand.engine;
+use farmhand.json;
+use farmhand.session;
+use farmhand.session.Session;
+use farmhand.ws;
+use A: std.allocator;
+use std.allocator.arena;
+use std.allocator.heap;
+use std.collections.slice.Slice;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use fs: std.filesystem;
+use std.input;
+use io_handle: std.io.handle;
+use std.io.reader;
+use std.print;
+use std.runtime;
+use system_os: std.system.os;
+use std.types.bool.bool;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use std.types.string.str_starts_with;
+
+val VERSION: str = "2.0.0";
+
+val HELP: str =
+    \\farmhand — drive a real browser on this Mac with real pointer and keyboard input
+    \\
+    \\Live session (the browser stays open between calls):
+    \\  farmhand start [-s NAME] [--headed] [--url URL] [--viewport 1280x800]
+    \\                 [--shots all|fail|none] [--no-cursor]
+    \\  farmhand do [-s NAME] ACTION VALUE...   one step:  do click '#save'   do click 400 220
+    \\  farmhand do [-s NAME] '<json>' | -      a step or a list of steps (- reads stdin)
+    \\  farmhand play [-s NAME]                 one JSON step or list per stdin line, one result
+    \\                                          line each; the connection stays open (real time)
+    \\  farmhand status [-s NAME] | farmhand list
+    \\  farmhand stop [-s NAME | --all]         closes the browser and writes report.json
+    \\
+    \\One-shot:
+    \\  farmhand run FILE.json|- [--headed] [--viewport WxH] [--shots MODE] [--keep-going]
+    \\  farmhand selftest [--headed]            prove real input works on this machine
+    \\
+    \\Actions: goto reload back click dblclick rightclick hover move moveby mousedown mouseup
+    \\         drag type press keydown keyup hold scroll wait shot expect eval snapshot viewport
+    \\Targets: "css selector" | "text=Save" | "xpath=//a" | [x, y] | {"selector": "...", "at": [dx, dy]}
+    \\Step extras: label, timeout, force, modifiers:["Shift"], expectFail, fullPage, settle, delay
+    \\
+    \\Output is one JSON object on stdout; a line per step goes to stderr. Exit 1 if a step failed.
+;
+
+rec Opts {
+    name:       str;
+    url:        str;
+    chrome:     str;
+    width:      i64;
+    height:     i64;
+    shots:      i64;
+    headed:     bool;
+    no_cursor:  bool;
+    all:        bool;
+    keep_going: bool;
+    # what is left after the flags
+    rest:   [64]str;
+    n_rest: usize;
+    # a complaint about the command line, nil when it parsed
+    bad: str;
+}
+
+fun die(a: str, b: str) i64 {
+    print.eprintf("farmhand: {}{}\n", a, b);
+    ret 2;
+}
+
+fun digits(s: str, out: *i64) bool {
+    val n: usize = str_len(s);
+    if (n == 0 || n > 9) { ret 0; }
+    var v: i64   = 0;
+    var i: usize = 0;
+    for (i < n) {
+        if (s[i] < '0' || s[i] > '9') { ret 0; }
+        v = v * 10 + (s[i] - '0')::i64;
+        i = i + 1;
+    }
+    @out = v;
+    ret 1;
+}
+
+fun numeric(s: str) bool {
+    val n: usize = str_len(s);
+    var i: usize = 0;
+    if (n > 0 && s[0] == '-') { i = 1; }
+    if (i == n)               { ret 0; }
+    var dots: i64 = 0;
+    for (i < n) {
+        if (s[i] == '.')              { dots = dots + 1; }
+        or (s[i] < '0' || s[i] > '9') { ret 0; }
+        i = i + 1;
+    }
+    ret dots <= 1 && s[n - 1] != '.';
+}
+
+# read the flags of a command line. with only_name set, just a leading -s NAME is a
+# flag and everything else is kept, so step text that looks like a flag is not eaten
+fun parse(argc: i64, argv: **u8, only_name: bool) Opts {
+    var o: Opts;
+    o.name   = nil;
+    o.url    = nil;
+    o.chrome = session.CHROME;
+    o.width  = 1280;
+    o.height = 800;
+    o.shots  = -1;
+    o.n_rest = 0;
+    o.bad    = nil;
+    var i: i64 = 2;
+    for (i < argc) {
+        val a:    str = argv[i::usize];
+        var next: str = nil;
+        if (i + 1 < argc) { next = argv[(i + 1)::usize]; }
+        i = i + 1;
+        if (str_equals(a, "-s") && (!only_name || o.n_rest == 0)) {
+            if (next == nil) { o.bad = "-s needs a session name"; }
+            o.name = next;
+            i      = i + 1;
+            cnt;
+        }
+        if (only_name || !str_starts_with(a, "--") || str_len(a) == 2) {
+            if (o.n_rest < 64) {
+                o.rest[o.n_rest] = a;
+                o.n_rest         = o.n_rest + 1;
+            }
+            cnt;
+        }
+        if (str_equals(a, "--headed"))     { o.headed = 1; }
+        or (str_equals(a, "--no-cursor"))  { o.no_cursor = 1; }
+        or (str_equals(a, "--all"))        { o.all = 1; }
+        or (str_equals(a, "--keep-going")) { o.keep_going = 1; }
+        or (str_equals(a, "--url")) {
+            if (next == nil) { o.bad = "--url needs a URL"; }
+            o.url = next;
+            i     = i + 1;
+        }
+        or (str_equals(a, "--chrome")) {
+            if (next == nil) { o.bad = "--chrome needs the path of a Chrome or Chromium binary"; }
+            or               { o.chrome = next; }
+            i = i + 1;
+        }
+        or (str_equals(a, "--browser")) {
+            if (next == nil || !(str_equals(next, "chrome") || str_equals(next, "chromium"))) {
+                o.bad = "--browser: this build drives Chrome only (it speaks the Chrome DevTools Protocol itself); Firefox and WebKit are not available";
+            }
+            i = i + 1;
+        }
+        or (str_equals(a, "--viewport")) {
+            var ok: bool = 0;
+            if (next != nil) {
+                var x: usize = 0;
+                val n: usize = str_len(next);
+                for (x < n && next[x] != 'x') { x = x + 1; }
+                if (x > 0 && x < n && x < 8) {
+                    var left: [8]u8;
+                    var j:    usize = 0;
+                    for (j < x) {
+                        left[j] = next[j];
+                        j       = j + 1;
+                    }
+                    left[x] = 0;
+                    ok      = digits(?left[0], ?o.width) && digits(?next[x + 1], ?o.height);
+                }
+            }
+            if (!ok) { o.bad = "--viewport wants WIDTHxHEIGHT, e.g. 1280x800"; }
+            i = i + 1;
+        }
+        or (str_equals(a, "--shots")) {
+            if (next != nil && str_equals(next, "all"))  { o.shots = session.SHOTS_ALL; }
+            or (next != nil && str_equals(next, "fail")) { o.shots = session.SHOTS_FAIL; }
+            or (next != nil && str_equals(next, "none")) { o.shots = session.SHOTS_NONE; }
+            or                                           { o.bad = "--shots wants all, fail or none"; }
+            i = i + 1;
+        }
+        or (str_equals(a, "--video") || str_equals(a, "--trace")) {
+            o.bad = "--video and --trace are not available; every step can be pictured with --shots all";
+        }
+        or (str_equals(a, "--help")) {
+            o.rest[0] = "--help";
+            o.n_rest  = 1;
+        }
+        or {
+            o.bad = "unknown flag; see farmhand help";
+            print.eprintf("farmhand: {}\n", a);
+        }
+    }
+    ret o;
+}
+
+fun read_stdin(a: *A.Allocator, out: *Buf) bool {
+    val f:   fs.File                           = fs.File{handle: io_handle.FileHandle{value: system_os.stdin()}};
+    var r:   reader.Reader                     = fs.reader(f);
+    val all: res[Vector[u8], reader.ReadError] = reader.read_all(a, ?r);
+    if (sel all.err) { ret 0; }
+    var bytes: Vector[u8] = all.ok;
+    val items: Slice[u8]  = vector.items[u8](?bytes);
+    buf.bytes(out, items.data, items.size);
+    ret 1;
+}
+
+fun known_action(name: str) bool {
+    val list:  str   = engine.ACTION_LIST;
+    val n:     usize = str_len(name);
+    val total: usize = str_len(list);
+    var i:     usize = 0;
+    for (i + n <= total) {
+        var same: bool  = 1;
+        var j:    usize = 0;
+        for (j < n) {
+            if (list[i + j] != name[j]) {
+                same = 0;
+                brk;
+            }
+            j = j + 1;
+        }
+        val starts: bool = i == 0 || list[i - 1] == ' ';
+        val ends:   bool = i + n == total || list[i + n] == ',';
+        if (same && starts && ends) { ret 1; }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+# turn "click #save", "click 400 220", "press Enter", "type hello world" into a step
+fun shorthand(o: *Opts, out: *Buf) bool {
+    val action: str = o.rest[0];
+    if (!known_action(action)) { ret 0; }
+    buf.byte(out, '{');
+    buf.jtext(out, action);
+    buf.byte(out, ':');
+    val is_type: bool = str_equals(action, "type");
+    if (o.n_rest == 1) {
+        if (str_equals(action, "shot"))     { buf.text(out, "\"shot\""); }
+        or (str_equals(action, "snapshot")) { buf.text(out, "\"body\""); }
+        or                                  { buf.text(out, "true"); }
+    }
+    or (o.n_rest == 3 && !is_type && numeric(o.rest[1]) && numeric(o.rest[2])) {
+        buf.byte(out, '[');
+        buf.text(out, o.rest[1]);
+        buf.byte(out, ',');
+        buf.text(out, o.rest[2]);
+        buf.byte(out, ']');
+    }
+    or {
+        var joined: Buf   = buf.make(out.a);
+        var i:      usize = 1;
+        for (i < o.n_rest) {
+            if (i > 1) { buf.byte(?joined, ' '); }
+            buf.text(?joined, o.rest[i]);
+            i = i + 1;
+        }
+        val text:         str  = buf.cstr(?joined);
+        val wants_number: bool = str_equals(action, "wait") || str_equals(action, "scroll");
+        if (!is_type && (text[0] == '[' || text[0] == '{')) { buf.text(out, text); }
+        or (wants_number && numeric(text))                  { buf.text(out, text); }
+        or                                                  { buf.jtext(out, text); }
+    }
+    buf.byte(out, '}');
+    ret 1;
+}
+
+# the steps of a parsed request: the array itself, a lone step, or the "steps" of an object
+fun steps_of(d: *json.Doc) i64 {
+    val inner: i64 = json.get(d, 0, "steps");
+    if (inner != json.NONE) { ret inner; }
+    ret 0;
+}
+
+fun find(s: *Session, a: *A.Allocator, root: str, name: str) i64 {
+    if (!session.name_ok(name)) { ret die("a session name is letters, digits, . _ - only: ", name); }
+    session.init(s, a, root, name);
+    if (!session.load(s)) {
+        print.eprintf("farmhand: no session \"{}\" — start one with: farmhand start -s {}\n", name, name);
+        ret 2;
+    }
+    if (!session.alive(s)) {
+        print.eprintf("farmhand: session \"{}\" has a state file but its browser is gone — clear it with: farmhand stop -s {}\n", name, name);
+        ret 2;
+    }
+    ret 0;
+}
+
+fun apply(s: *Session, o: *Opts) {
+    if (o.headed)     { s.headed = 1; }
+    if (o.no_cursor)  { s.cursor = 0; }
+    if (o.shots >= 0) { s.shots = o.shots; }
+    s.width  = o.width;
+    s.height = o.height;
+}
+
+# start a browser for s, size its viewport, and leave e attached to its page
+fun begin(s: *Session, e: *engine.Eng, a: *A.Allocator, t: *A.Allocator, chrome: str) bool {
+    if (!session.launch(s, chrome)) {
+        print.eprintf("farmhand: {}\n", buf.cstr(?s.fail));
+        ret 0;
+    }
+    if (!engine.open(e, a, t, s)) {
+        print.eprintf("farmhand: {}\n", buf.cstr(?e.err));
+        session.stop(s);
+        ret 0;
+    }
+    if (!engine.size_viewport(e, s.width, s.height)) { print.eprintf("farmhand: warning: {}\n", buf.cstr(?e.err)); }
+    # park the pointer inside the page rather than on its corner
+    s.mx = s.width / 2;
+    s.my = s.height / 2;
+    ret 1;
+}
+
+fun cmd_start(o: *Opts, a: *A.Allocator, t: *A.Allocator, root: str) i64 {
+    var name: str = "default";
+    if (o.name != nil)          { name = o.name; }
+    or (o.n_rest > 0)           { name = o.rest[0]; }
+    if (!session.name_ok(name)) { ret die("a session name is letters, digits, . _ - only: ", name); }
+    var s: Session;
+    session.init(?s, a, root, name);
+    if (session.load(?s)) {
+        if (session.alive(?s)) {
+            print.eprintf("farmhand: session \"{}\" is already running (farmhand stop -s {})\n", name, name);
+            ret 2;
+        }
+        # a state file whose browser died: clear it away and start clean
+        session.stop(?s);
+        session.init(?s, a, root, name);
+    }
+    apply(?s, o);
+    var e: engine.Eng;
+    if (!begin(?s, ?e, a, t, o.chrome)) { ret 2; }
+    var out: Buf  = buf.make(t);
+    var all: bool = 1;
+    if (o.url != nil) {
+        var req: Buf = buf.make(t);
+        buf.text(?req, "[{\"goto\":");
+        buf.jtext(?req, o.url);
+        buf.text(?req, "}]");
+        var d: json.Doc = json.read(t, req.data, req.len);
+        all = engine.run(?e, ?d, 0, 0, ?out);
+    }
+    or {
+        buf.text(?out, "{\"ok\":true,\"session\":");
+        buf.jtext(?out, name);
+        buf.text(?out, ",\"pid\":");
+        buf.int(?out, s.pid);
+        buf.text(?out, ",\"port\":");
+        buf.int(?out, s.port);
+        buf.text(?out, ",\"headed\":");
+        if (s.headed != 0) { buf.text(?out, "true"); }
+        or                 { buf.text(?out, "false"); }
+        buf.text(?out, ",\"viewport\":[");
+        buf.int(?out, s.width);
+        buf.byte(?out, ',');
+        buf.int(?out, s.height);
+        buf.text(?out, "],\"runDir\":");
+        buf.jtext(?out, buf.cstr(?s.run_dir));
+        buf.byte(?out, '}');
+    }
+    engine.close(?e);
+    session.save(?s);
+    print.println(buf.cstr(?out));
+    if (all) { ret 0; }
+    ret 1;
+}
+
+fun cmd_do(o: *Opts, a: *A.Allocator, t: *A.Allocator, root: str) i64 {
+    var name: str = "default";
+    if (o.name != nil) { name = o.name; }
+    if (o.n_rest == 0) { ret die("do: give an action, a JSON step, or - for stdin", ""); }
+    var req:  Buf = buf.make(t);
+    val head: str = o.rest[0];
+    if (str_equals(head, "-")) {
+        if (!read_stdin(t, ?req)) { ret die("do: cannot read stdin", ""); }
+    }
+    or (head[0] == '[' || head[0] == '{') {
+        var i: usize = 0;
+        for (i < o.n_rest) {
+            if (i > 0) { buf.byte(?req, ' '); }
+            buf.text(?req, o.rest[i]);
+            i = i + 1;
+        }
+    }
+    or (!shorthand(o, ?req)) {
+        print.eprintf("farmhand: do: unknown action \"{}\" (use {})\n", head, engine.ACTION_LIST);
+        ret 2;
+    }
+    var d: json.Doc = json.read(t, req.data, req.len);
+    if (!json.ok(?d)) { ret die("do: that is not valid JSON", ""); }
+    var s:     Session;
+    val found: i64 = find(?s, a, root, name);
+    if (found != 0) { ret found; }
+    var e: engine.Eng;
+    if (!engine.open(?e, a, t, ?s)) { ret die(buf.cstr(?e.err), ""); }
+    var out: Buf  = buf.make(t);
+    val all: bool = engine.run(?e, ?d, steps_of(?d), o.keep_going, ?out);
+    engine.close(?e);
+    session.save(?s);
+    print.println(buf.cstr(?out));
+    if (all) { ret 0; }
+    ret 1;
+}
+
+# one request per stdin line, one result per stdout line, on a connection that stays
+# open: the mode for driving something that will not wait, such as a game
+fun cmd_play(o: *Opts, a: *A.Allocator, t: *A.Allocator, ar: *arena.Arena, root: str) i64 {
+    var name: str = "default";
+    if (o.name != nil) { name = o.name; }
+    var s:     Session;
+    val found: i64 = find(?s, a, root, name);
+    if (found != 0)   { ret found; }
+    if (o.shots >= 0) { s.shots = o.shots; }
+    var e: engine.Eng;
+    if (!engine.open(?e, a, t, ?s)) { ret die(buf.cstr(?e.err), ""); }
+    e.narrate = 0;
+    val cap:  usize             = 4194304;
+    val line: res[*u8, A.Error] = A.allocate[u8](a, cap);
+    if (sel line.err) { ret die("out of memory", ""); }
+    var failed: bool = 0;
+    for {
+        val got: res[usize, input.InputError] = input.read_line(line.ok, cap);
+        if (sel got.err) { brk; }
+        if (got.ok == 0) { cnt; }
+        var d:   json.Doc = json.read(t, line.ok, got.ok);
+        var out: Buf      = buf.make(t);
+        if (!json.ok(?d))                             { buf.text(?out, "{\"ok\":false,\"error\":\"that line is not valid JSON\"}"); }
+        or (json.truthy(?d, json.get(?d, 0, "quit"))) { brk; }
+        or {
+            if (!engine.run(?e, ?d, steps_of(?d), json.truthy(?d, json.get(?d, 0, "keepGoing")), ?out)) { failed = 1; }
+        }
+        print.println(buf.cstr(?out));
+        if (!e.c.sock.live) { brk; }
+        arena.reset(ar);
+    }
+    engine.close(?e);
+    session.save(?s);
+    if (failed) { ret 1; }
+    ret 0;
+}
+
+fun describe(s: *Session, out: *Buf) {
+    buf.text(out, "{\"session\":");
+    buf.jtext(out, buf.cstr(?s.name));
+    buf.text(out, ",\"pid\":");
+    buf.int(out, s.pid);
+    buf.text(out, ",\"port\":");
+    buf.int(out, s.port);
+    buf.text(out, ",\"headed\":");
+    if (s.headed != 0) { buf.text(out, "true"); }
+    or                 { buf.text(out, "false"); }
+    session.page_info(s, out);
+    buf.text(out, ",\"stepsRun\":");
+    buf.int(out, s.n);
+    buf.text(out, ",\"failed\":");
+    buf.int(out, s.fails);
+    buf.text(out, ",\"pointer\":[");
+    buf.int(out, s.mx);
+    buf.byte(out, ',');
+    buf.int(out, s.my);
+    buf.text(out, "],\"runDir\":");
+    buf.jtext(out, buf.cstr(?s.run_dir));
+    buf.byte(out, '}');
+}
+
+fun cmd_status(o: *Opts, a: *A.Allocator, root: str) i64 {
+    var name: str = "default";
+    if (o.name != nil) { name = o.name; }
+    or (o.n_rest > 0)  { name = o.rest[0]; }
+    var s:     Session;
+    val found: i64 = find(?s, a, root, name);
+    if (found != 0) { ret found; }
+    var out: Buf = buf.make(a);
+    describe(?s, ?out);
+    print.println(buf.cstr(?out));
+    ret 0;
+}
+
+fun cmd_list(a: *A.Allocator, root: str) i64 {
+    var all: Vector[str] = vector.init[str](a);
+    session.names(a, root, ?all);
+    var out: Buf = buf.make(a);
+    buf.byte(?out, '[');
+    var shown: i64   = 0;
+    var i:     usize = 0;
+    for (i < vector.length[str](?all)) {
+        val got: opt[*str] = vector.get[str](?all, i);
+        i = i + 1;
+        if (sel got.none) { cnt; }
+        var s: Session;
+        session.init(?s, a, root, @got.some);
+        if (!session.load(?s) || !session.alive(?s)) { cnt; }
+        if (shown > 0)                               { buf.byte(?out, ','); }
+        describe(?s, ?out);
+        shown = shown + 1;
+    }
+    buf.byte(?out, ']');
+    print.println(buf.cstr(?out));
+    ret 0;
+}
+
+fun stop_one(s: *Session, out: *Buf) {
+    var path:  Buf  = buf.make(s.a);
+    val wrote: bool = session.report(s, ?path);
+    session.stop(s);
+    buf.text(out, "{\"session\":");
+    buf.jtext(out, buf.cstr(?s.name));
+    buf.text(out, ",\"ok\":");
+    if (s.fails == 0) { buf.text(out, "true"); }
+    or                { buf.text(out, "false"); }
+    buf.text(out, ",\"stepsRun\":");
+    buf.int(out, s.n);
+    buf.text(out, ",\"failed\":");
+    buf.int(out, s.fails);
+    buf.text(out, ",\"runDir\":");
+    buf.jtext(out, buf.cstr(?s.run_dir));
+    if (wrote) {
+        buf.text(out, ",\"report\":");
+        buf.jtext(out, buf.cstr(?path));
+    }
+    buf.byte(out, '}');
+}
+
+fun cmd_stop(o: *Opts, a: *A.Allocator, root: str) i64 {
+    var out: Buf = buf.make(a);
+    buf.byte(?out, '[');
+    if (o.all) {
+        var all: Vector[str] = vector.init[str](a);
+        session.names(a, root, ?all);
+        var shown: i64   = 0;
+        var i:     usize = 0;
+        for (i < vector.length[str](?all)) {
+            val got: opt[*str] = vector.get[str](?all, i);
+            i = i + 1;
+            if (sel got.none) { cnt; }
+            var s: Session;
+            session.init(?s, a, root, @got.some);
+            if (!session.load(?s)) { cnt; }
+            if (shown > 0)         { buf.byte(?out, ','); }
+            stop_one(?s, ?out);
+            shown = shown + 1;
+        }
+    }
+    or {
+        var name: str = "default";
+        if (o.name != nil)          { name = o.name; }
+        or (o.n_rest > 0)           { name = o.rest[0]; }
+        if (!session.name_ok(name)) { ret die("a session name is letters, digits, . _ - only: ", name); }
+        var s: Session;
+        session.init(?s, a, root, name);
+        if (!session.load(?s)) { ret die("no session ", name); }
+        stop_one(?s, ?out);
+    }
+    buf.byte(?out, ']');
+    print.println(buf.cstr(?out));
+    ret 0;
+}
+
+# run a whole spec in a browser of its own: {url, steps, headed, viewport, shots} or a bare list
+fun run_spec(o: *Opts, a: *A.Allocator, t: *A.Allocator, root: str, spec: *Buf, label: str, url: str) i64 {
+    var d: json.Doc = json.read(t, spec.data, spec.len);
+    if (!json.ok(?d)) { ret die("the steps are not valid JSON", ""); }
+    var name: Buf = buf.make(a);
+    buf.text(?name, "run-");
+    session.stamp(?name);
+    buf.byte(?name, '-');
+    buf.int(?name, ws.now_ms() % 100000);
+    var s: Session;
+    session.init(?s, a, root, buf.cstr(?name));
+    apply(?s, o);
+    if (json.kind(?d, 0) == json.K_OBJ) {
+        if (json.truthy(?d, json.get(?d, 0, "headed"))) { s.headed = 1; }
+        val vp: i64 = json.get(?d, 0, "viewport");
+        if (vp != json.NONE && o.width == 1280 && o.height == 800) {
+            s.width  = json.int(?d, json.get(?d, vp, "width"));
+            s.height = json.int(?d, json.get(?d, vp, "height"));
+        }
+        val shots: i64 = json.get(?d, 0, "shots");
+        if (o.shots < 0 && json.text_is(?d, shots, "fail")) { s.shots = session.SHOTS_FAIL; }
+        if (o.shots < 0 && json.text_is(?d, shots, "none")) { s.shots = session.SHOTS_NONE; }
+    }
+    buf.text(?s.run_dir, root);
+    buf.text(?s.run_dir, "/runs/");
+    session.stamp(?s.run_dir);
+    buf.byte(?s.run_dir, '-');
+    buf.text(?s.run_dir, label);
+
+    var e: engine.Eng;
+    if (!begin(?s, ?e, a, t, o.chrome)) { ret 2; }
+    var all:   bool = 1;
+    var first: Buf  = buf.make(t);
+    var goto:  Buf  = buf.make(t);
+    if (url != nil) {
+        buf.text(?goto, "[{\"goto\":");
+        buf.jtext(?goto, url);
+        buf.text(?goto, "}]");
+    }
+    or (json.get(?d, 0, "url") != json.NONE) {
+        buf.text(?goto, "[{\"goto\":");
+        json.raw(?d, json.get(?d, 0, "url"), ?goto);
+        buf.text(?goto, "}]");
+    }
+    if (goto.len > 0) {
+        var g: json.Doc = json.read(t, goto.data, goto.len);
+        all = engine.run(?e, ?g, 0, 0, ?first);
+    }
+    var rest: Buf = buf.make(t);
+    if (all) { all = engine.run(?e, ?d, steps_of(?d), o.keep_going, ?rest); }
+    engine.close(?e);
+    session.save(?s);
+
+    var path: Buf = buf.make(a);
+    session.report(?s, ?path);
+    session.stop(?s);
+    var out: Buf = buf.make(t);
+    buf.text(?out, "{\"ok\":");
+    if (all) { buf.text(?out, "true"); }
+    or       { buf.text(?out, "false"); }
+    buf.text(?out, ",\"stepsRun\":");
+    buf.int(?out, s.n);
+    buf.text(?out, ",\"failed\":");
+    buf.int(?out, s.fails);
+    buf.text(?out, ",\"runDir\":");
+    buf.jtext(?out, buf.cstr(?s.run_dir));
+    buf.text(?out, ",\"report\":");
+    buf.jtext(?out, buf.cstr(?path));
+    buf.byte(?out, '}');
+    print.println(buf.cstr(?out));
+    if (all) {
+        print.eprintln("PASS");
+        ret 0;
+    }
+    print.eprintln("FAIL");
+    ret 1;
+}
+
+fun cmd_run(o: *Opts, a: *A.Allocator, t: *A.Allocator, root: str) i64 {
+    if (o.n_rest == 0) { ret die("run FILE.json  (or - for stdin)", ""); }
+    val src:   str = o.rest[0];
+    var spec:  Buf = buf.make(a);
+    var label: Buf = buf.make(a);
+    if (str_equals(src, "-")) {
+        if (!read_stdin(a, ?spec)) { ret die("run: cannot read stdin", ""); }
+        buf.text(?label, "run");
+    }
+    or {
+        val read: res[str, fs.FsError] = fs.read_string(a, src);
+        if (sel read.err) { ret die("run: cannot read ", src); }
+        buf.text(?spec, read.ok);
+        # the file's name without folders or .json names the run
+        var from: usize = 0;
+        var i:    usize = 0;
+        val n:    usize = str_len(src);
+        for (i < n) {
+            if (src[i] == '/') { from = i + 1; }
+            i = i + 1;
+        }
+        i = from;
+        for (i < n && !str_equals(?src[i], ".json")) {
+            val c:     u8   = src[i];
+            val plain: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+            if (plain) { buf.byte(?label, c); }
+            or         { buf.byte(?label, '_'); }
+            i = i + 1;
+        }
+        if (label.len == 0) { buf.text(?label, "run"); }
+    }
+    ret run_spec(o, a, t, root, ?spec, buf.cstr(?label), nil);
+}
+
+fun cmd_selftest(o: *Opts, a: *A.Allocator, t: *A.Allocator, root: str) i64 {
+    var file: Buf = buf.make(a);
+    buf.text(?file, root);
+    buf.text(?file, "/selftest/steps.json");
+    val read: res[str, fs.FsError] = fs.read_string(a, buf.cstr(?file));
+    if (sel read.err) { ret die("selftest: cannot read ", buf.cstr(?file)); }
+    var spec: Buf = buf.make(a);
+    buf.text(?spec, read.ok);
+    var url: Buf = buf.make(a);
+    buf.text(?url, "file://");
+    buf.text(?url, root);
+    buf.text(?url, "/selftest/page.html");
+    ret run_spec(o, a, t, root, ?spec, "selftest", buf.cstr(?url));
+}
+
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    # one heap for what lasts, and an arena over it for scratch that play resets per line
+    var source: heap.Source;
+    var h:      heap.Heap;
+    heap.native_source(?source);
+    val begun: err[A.Error] = heap.init(?h, ?source, 0);
+    if (sel begun.err) { ret 2; }
+    var a:    A.Allocator;
+    val made: err[A.Error] = heap.allocator(?a, ?h);
+    if (sel made.err) { ret 2; }
+    var ar:     arena.Arena;
+    val opened: err[A.Error] = arena.init(?ar, ?a, 0);
+    if (sel opened.err) { ret 2; }
+    var t:     A.Allocator;
+    val armed: err[A.Error] = arena.allocator(?t, ?ar);
+    if (sel armed.err) { ret 2; }
+
+    if (argc < 2) {
+        print.println(HELP);
+        ret 0;
+    }
+    val cmd: str = argv[1];
+    if (str_equals(cmd, "help") || str_equals(cmd, "--help") || str_equals(cmd, "-h")) {
+        print.println(HELP);
+        ret 0;
+    }
+    if (str_equals(cmd, "version") || str_equals(cmd, "--version")) {
+        print.printlnf("farmhand {} (built in Mach {})", VERSION, "8");
+        ret 0;
+    }
+    var root: Buf = buf.make(?a);
+    if (!session.root_dir(?a, ?root)) { ret die("cannot find the farmhand folder; set FARMHAND_HOME", ""); }
+    val only_name: bool = str_equals(cmd, "do");
+    var o:         Opts = parse(argc, argv, only_name);
+    if (o.bad != nil) { ret die(o.bad, ""); }
+    if (o.n_rest == 1 && str_equals(o.rest[0], "--help")) {
+        print.println(HELP);
+        ret 0;
+    }
+    val r: str = buf.cstr(?root);
+    if (str_equals(cmd, "start"))    { ret cmd_start(?o, ?a, ?t, r); }
+    if (str_equals(cmd, "do"))       { ret cmd_do(?o, ?a, ?t, r); }
+    if (str_equals(cmd, "play"))     { ret cmd_play(?o, ?a, ?t, ?ar, r); }
+    if (str_equals(cmd, "status"))   { ret cmd_status(?o, ?a, r); }
+    if (str_equals(cmd, "list"))     { ret cmd_list(?a, r); }
+    if (str_equals(cmd, "stop"))     { ret cmd_stop(?o, ?a, r); }
+    if (str_equals(cmd, "run"))      { ret cmd_run(?o, ?a, ?t, r); }
+    if (str_equals(cmd, "selftest")) { ret cmd_selftest(?o, ?a, ?t, r); }
+    print.eprintf("farmhand: unknown command \"{}\"\n\n", cmd);
+    print.eprintln(HELP);
+    ret 2;
+}
